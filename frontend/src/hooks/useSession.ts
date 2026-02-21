@@ -30,9 +30,13 @@ export function useSession() {
   // Transcript
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
 
-  // Audio refs
+  // Refs
   const micRef = useRef<MicrophoneCapture | null>(null);
   const playerRef = useRef<AudioPlayer | null>(null);
+  const pendingStartRef = useRef<{
+    documentId?: string | null;
+    namespace?: string | null;
+  } | null>(null);
 
   // Initialize audio player on mount
   useEffect(() => {
@@ -109,9 +113,39 @@ export function useSession() {
     onAudioData: handleAudioData,
   });
 
+  // When WebSocket connects, send the pending session_start and start mic
+  useEffect(() => {
+    if (!isConnected || !pendingStartRef.current) return;
+
+    const params = pendingStartRef.current;
+    pendingStartRef.current = null;
+
+    setStatus("connecting");
+    sendMessage({
+      type: "session_start",
+      document_id: params.documentId,
+      namespace: params.namespace,
+    });
+
+    // Start microphone
+    const mic = new MicrophoneCapture();
+    mic
+      .start((audioData) => {
+        sendAudio(audioData);
+      })
+      .then(() => {
+        micRef.current = mic;
+      })
+      .catch((e) => {
+        console.error("Microphone error:", e);
+        setError("Failed to access microphone. Please check permissions.");
+        setStatus("error");
+      });
+  }, [isConnected, sendMessage, sendAudio]);
+
   // Start a tutoring session
   const startSession = useCallback(
-    async (documentId?: string | null, namespace?: string | null) => {
+    (documentId?: string | null, namespace?: string | null) => {
       setError(null);
       setStatus("preparing");
       setTranscript([]);
@@ -119,50 +153,23 @@ export function useSession() {
       setWhiteboardElements([]);
       setShowUpload(false);
 
-      // Connect WebSocket
+      // Store params — the useEffect above fires when WS connects
+      pendingStartRef.current = { documentId, namespace };
       connect();
-
-      // Wait a moment for WS to open, then send start
-      // (In production, use onConnected callback)
-      await new Promise((r) => setTimeout(r, 500));
-
-      setStatus("connecting");
-      sendMessage({
-        type: "session_start",
-        document_id: documentId,
-        namespace: namespace,
-      });
-
-      // Start microphone capture
-      try {
-        const mic = new MicrophoneCapture();
-        await mic.start((audioData) => {
-          sendAudio(audioData);
-        });
-        micRef.current = mic;
-      } catch (e) {
-        console.error("Microphone error:", e);
-        setError("Failed to access microphone. Please check permissions.");
-        setStatus("error");
-      }
     },
-    [connect, sendMessage, sendAudio]
+    [connect]
   );
 
   // End the session
   const endSession = useCallback(() => {
-    // Stop mic
     micRef.current?.stop();
     micRef.current = null;
 
-    // Stop audio playback
     playerRef.current?.interrupt();
 
-    // Tell backend
     sendMessage({ type: "session_end" });
     disconnect();
 
-    // Reset state
     setStatus("idle");
     setAIState("idle");
     setWhiteboardVisible(false);
@@ -184,26 +191,17 @@ export function useSession() {
   );
 
   return {
-    // State
     status,
     aiState,
     error,
     isConnected,
-
-    // Whiteboard
     whiteboardVisible,
     whiteboardTitle,
     whiteboardElements,
-
-    // Upload
     showUpload,
     uploadType,
     uploadMessage,
-
-    // Transcript
     transcript,
-
-    // Actions
     startSession,
     endSession,
     sendImage,

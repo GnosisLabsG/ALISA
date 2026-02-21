@@ -1,195 +1,188 @@
 """
-RAG retrieval engine.
-Handles Pinecone queries, OpenAI embeddings, and BGE reranking.
+ALISA Backend — FastAPI application.
+Entry point for the WebSocket server that bridges frontend ↔ Gemini Live API.
 """
 
 import asyncio
 import logging
-from typing import Optional
+from contextlib import asynccontextmanager
 
-from openai import OpenAI
-from pinecone import Pinecone
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import (
-    OPENAI_API_KEY,
-    EMBEDDING_MODEL,
-    PINECONE_API_KEY,
-    PINECONE_INDEX_NAME,
+from app.config import FRONTEND_URL
+from app.session.manager import TutoringSession
+from app.websocket.messages import parse_client_message, msg_session_error
+
+# Configure logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s"
 )
-
+# Quiet down noisy libraries
+logging.getLogger("websockets").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("openai").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-# Initialize clients (singleton pattern)
-_openai_client: Optional[OpenAI] = None
-_pinecone_index = None
-_reranker = None
+# Track active sessions
+active_sessions: dict[str, TutoringSession] = {}
 
 
-def get_openai_client() -> OpenAI:
-    global _openai_client
-    if _openai_client is None:
-        _openai_client = OpenAI(api_key=OPENAI_API_KEY)
-    return _openai_client
-
-
-def get_pinecone_index():
-    global _pinecone_index
-    if _pinecone_index is None:
-        pc = Pinecone(api_key=PINECONE_API_KEY)
-        _pinecone_index = pc.Index(PINECONE_INDEX_NAME)
-    return _pinecone_index
-
-
-def get_reranker():
-    """Lazy-load BGE reranker (heavy model, load once)."""
-    global _reranker
-    if _reranker is None:
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application startup and shutdown."""
+    logger.info("ALISA backend starting up...")
+    yield
+    # Cleanup all active sessions on shutdown
+    for session_id, session in active_sessions.items():
         try:
-            from FlagEmbedding import FlagReranker
-            _reranker = FlagReranker("BAAI/bge-reranker-v2-m3", use_fp16=True)
-            logger.info("BGE reranker loaded successfully")
-        except Exception as e:
-            logger.warning(f"Failed to load BGE reranker: {e}. Falling back to no reranking.")
-            _reranker = False  # Sentinel to prevent retry
-    return _reranker if _reranker is not False else None
+            await session.stop()
+        except Exception:
+            pass
+    logger.info("ALISA backend shut down.")
 
 
-def _embed_text(text: str) -> list[float]:
-    """Generate embedding using OpenAI text-embedding-3-large."""
-    client = get_openai_client()
-    response = client.embeddings.create(
-        input=text,
-        model=EMBEDDING_MODEL,
-        encoding_format="float"
-    )
-    return response.data[0].embedding
+app = FastAPI(
+    title="ALISA Backend",
+    description="AI Live Learning Companion — Real-time voice tutoring backend",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# CORS for Next.js frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[FRONTEND_URL, "http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-def _rerank_results(query: str, matches: list, top_k: int = 5) -> list:
-    """Rerank Pinecone results using BGE reranker."""
-    reranker = get_reranker()
-
-    if not reranker or not matches:
-        # No reranker available — return top_k by vector similarity
-        return matches[:top_k]
-
-    pairs = [[query, m.metadata.get("text", "")] for m in matches]
-    scores = reranker.compute_score(pairs, normalize=True)
-
-    scored = list(zip(matches, scores))
-    scored.sort(key=lambda x: x[1], reverse=True)
-
-    return [match for match, score in scored[:top_k]]
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "active_sessions": len(active_sessions),
+    }
 
 
-async def preload_context(document_id: str, namespace: str) -> str:
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
     """
-    Pre-load broad context from a document at session start.
-    Uses multiple broad queries to get representative chunks.
-    No reranking — we want breadth over precision here.
+    Main WebSocket endpoint for live tutoring sessions.
     
-    Returns formatted context string for system instruction.
+    Protocol:
+    1. Client connects
+    2. Client sends JSON: {"type": "session_start", "document_id": "...", "namespace": "..."}
+    3. Server pre-loads context and connects to Gemini
+    4. Server sends JSON: {"type": "session_ready"}
+    5. Client streams audio as binary frames
+    6. Server streams audio responses as binary frames
+    7. Server sends JSON messages for whiteboard, uploads, etc.
+    8. Client sends JSON: {"type": "session_end"} or disconnects
     """
-    index = get_pinecone_index()
+    await websocket.accept()
+    session_id = str(id(websocket))
+    session: TutoringSession = None
 
-    broad_queries = [
-        "main concepts and key topics overview",
-        "important definitions formulas and equations",
-        "examples explanations and applications",
-    ]
+    logger.info(f"WebSocket connected: {session_id}")
 
-    all_chunks = []
-    seen_ids = set()
+    try:
+        while True:
+            # Receive a message (can be text/JSON or binary/audio)
+            message = await websocket.receive()
 
-    for query in broad_queries:
-        # Run embedding in thread pool to not block async loop
-        embedding = await asyncio.to_thread(_embed_text, query)
+            if "text" in message:
+                # JSON control message from client
+                data = parse_client_message(message["text"])
+                if not data:
+                    continue
 
-        results = await asyncio.to_thread(
-            lambda: index.namespace(namespace).query(
-                vector=embedding,
-                top_k=10,
-                filter={"document_id": document_id},
-                include_metadata=True
-            )
-        )
+                msg_type = data.get("type")
 
-        for match in results.matches:
-            if match.id not in seen_ids:
-                seen_ids.add(match.id)
-                all_chunks.append(match)
+                # --- Session Start ---
+                if msg_type == "session_start":
+                    if session:
+                        await session.stop()
 
-    # Sort by chunk_id to maintain document order
-    all_chunks.sort(key=lambda x: x.metadata.get("chunk_id", 0))
+                    session = TutoringSession(websocket)
+                    active_sessions[session_id] = session
 
-    # Take top 20 chunks
-    selected = all_chunks[:20]
+                    doc_id = data.get("document_id")
+                    namespace = data.get("namespace")
 
-    if not selected:
-        logger.warning(f"No chunks found for document {document_id} in namespace {namespace}")
-        return ""
+                    try:
+                        await session.start(
+                            document_id=doc_id,
+                            namespace=namespace
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to start session: {e}")
+                        await websocket.send_text(
+                            msg_session_error(f"Failed to start: {str(e)}")
+                        )
+                        if session_id in active_sessions:
+                            del active_sessions[session_id]
+                        session = None
 
-    # Format for system instruction
-    parts = []
-    for chunk in selected:
-        meta = chunk.metadata
-        heading = meta.get("headings", "")
-        text = meta.get("text", "")
-        header = f"[{heading}]\n" if heading else ""
-        parts.append(f"{header}{text}")
+                # --- Session End ---
+                elif msg_type == "session_end":
+                    if session:
+                        await session.stop()
+                        if session_id in active_sessions:
+                            del active_sessions[session_id]
+                        session = None
+                    logger.info(f"Session ended by client: {session_id}")
 
-    context = "\n\n---\n\n".join(parts)
-    logger.info(f"Pre-loaded {len(selected)} chunks ({len(context)} chars)")
-    return context
+                # --- Text message to AI ---
+                elif msg_type == "text_message":
+                    if session:
+                        text = data.get("text", "")
+                        await session.handle_text_from_client(text)
+
+                # --- Image upload (base64) ---
+                elif msg_type == "image_upload":
+                    if session:
+                        img_b64 = data.get("image_base64", "")
+                        mime = data.get("mime_type", "image/jpeg")
+                        await session.handle_image_from_client(img_b64, mime)
+
+                # --- Interrupt ---
+                elif msg_type == "interrupt":
+                    logger.debug("Client interrupt signal")
+                    # Gemini handles barge-in automatically via VAD
+
+            elif "bytes" in message:
+                # Binary frame = raw audio from client microphone
+                if session:
+                    await session.handle_audio_from_client(message["bytes"])
+
+    except WebSocketDisconnect:
+        logger.info(f"WebSocket disconnected: {session_id}")
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}", exc_info=True)
+    finally:
+        # Cleanup
+        if session:
+            try:
+                await session.stop()
+            except Exception:
+                pass
+        if session_id in active_sessions:
+            del active_sessions[session_id]
+        logger.info(f"Session cleaned up: {session_id}")
 
 
-async def search_knowledge_base(
-    query: str,
-    document_id: str,
-    namespace: str,
-    top_k: int = 5
-) -> list[dict]:
-    """
-    Full RAG search pipeline: embed → query Pinecone → rerank → return.
-    Called when Gemini triggers the search_knowledge_base function.
-    
-    Returns list of chunk dicts with text, headings, and content flags.
-    """
-    logger.info(f"RAG search: '{query}' in doc={document_id}")
-
-    # 1. Embed query
-    embedding = await asyncio.to_thread(_embed_text, query)
-
-    # 2. Query Pinecone (over-fetch for reranking)
-    results = await asyncio.to_thread(
-        lambda: get_pinecone_index().namespace(namespace).query(
-            vector=embedding,
-            top_k=20,
-            filter={"document_id": document_id},
-            include_metadata=True
-        )
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        log_level="info",
     )
-
-    if not results.matches:
-        logger.info("No matches found in Pinecone")
-        return []
-
-    # 3. Rerank
-    reranked = await asyncio.to_thread(_rerank_results, query, results.matches, top_k)
-
-    # 4. Format results
-    chunks = []
-    for match in reranked:
-        meta = match.metadata
-        chunks.append({
-            "text": meta.get("text", ""),
-            "headings": meta.get("headings", ""),
-            "has_math": meta.get("has_math", False),
-            "has_image": meta.get("has_image", False),
-            "has_table": meta.get("has_table", False),
-            "content_type": meta.get("content_type", "unknown"),
-            "score": match.score,
-        })
-
-    logger.info(f"RAG search returned {len(chunks)} chunks")
-    return chunks

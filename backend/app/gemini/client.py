@@ -4,8 +4,6 @@ Manages bidirectional audio streaming session with function calling support.
 """
 
 import asyncio
-import base64
-import json
 import logging
 from typing import Callable, Optional
 
@@ -35,16 +33,6 @@ class GeminiLiveSession:
         on_transcription: Optional[Callable[[str, str], None]] = None,
         pre_loaded_context: str = "",
     ):
-        """
-        Args:
-            on_audio: callback(audio_bytes) - called with audio response chunks
-            on_tool_call: callback(tool_call_dict) - called when Gemini wants a function executed
-            on_text: callback(text) - called with text response parts
-            on_interrupted: callback() - called when Gemini's turn is interrupted
-            on_turn_complete: callback() - called when Gemini finishes a turn
-            on_transcription: callback(text, source) - called with transcriptions (source: 'user' or 'model')
-            pre_loaded_context: RAG context to include in system instruction
-        """
         self.on_audio = on_audio
         self.on_tool_call = on_tool_call
         self.on_text = on_text
@@ -57,27 +45,27 @@ class GeminiLiveSession:
         self.session = None
         self._running = False
         self._receive_task = None
+        self._context_manager = None
 
-    def _build_config(self) -> dict:
+    def _build_config(self) -> types.LiveConnectConfig:
         """Build the Gemini Live session configuration."""
         system_instruction = build_system_instruction(self.pre_loaded_context)
         tools = get_tool_declarations()
 
-        config = {
-            "response_modalities": ["AUDIO"],
-            "system_instruction": system_instruction,
-            "tools": tools,
-            # Enable transcription for both input and output
-            "input_audio_transcription": {},
-            "output_audio_transcription": {},
-            "speech_config": {
-                "voice_config": {
-                    "prebuilt_voice_config": {
-                        "voice_name": "Kore"  # Warm, friendly voice
-                    }
-                }
-            },
-        }
+        config = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction=types.Content(
+                parts=[types.Part(text=system_instruction)]
+            ),
+            tools=tools,
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name="Kore"
+                    )
+                )
+            ),
+        )
 
         return config
 
@@ -87,10 +75,11 @@ class GeminiLiveSession:
 
         logger.info(f"Connecting to Gemini Live API with model: {GEMINI_MODEL}")
 
-        self.session = await self.client.aio.live.connect(
+        self._context_manager = self.client.aio.live.connect(
             model=GEMINI_MODEL,
             config=config
-        ).__aenter__()
+        )
+        self.session = await self._context_manager.__aenter__()
 
         self._running = True
         self._receive_task = asyncio.create_task(self._receive_loop())
@@ -108,13 +97,14 @@ class GeminiLiveSession:
             except asyncio.CancelledError:
                 pass
 
-        if self.session:
+        if self._context_manager:
             try:
-                await self.session.__aexit__(None, None, None)
+                await self._context_manager.__aexit__(None, None, None)
             except Exception as e:
                 logger.warning(f"Error closing Gemini session: {e}")
 
         self.session = None
+        self._context_manager = None
         logger.info("Gemini Live session disconnected")
 
     async def send_audio(self, audio_bytes: bytes):
@@ -122,8 +112,7 @@ class GeminiLiveSession:
         Send raw audio data to Gemini.
         Audio must be PCM 16-bit, 16kHz, mono.
         """
-        if not self.session:
-            logger.warning("Cannot send audio: session not connected")
+        if not self.session or not self._running:
             return
 
         try:
@@ -134,42 +123,48 @@ class GeminiLiveSession:
                 )
             )
         except Exception as e:
-            logger.error(f"Error sending audio to Gemini: {e}")
+            if self._running:
+                logger.error(f"Error sending audio to Gemini: {e}")
+                self._running = False
 
     async def send_text(self, text: str):
         """Send a text message to Gemini."""
-        if not self.session:
+        if not self.session or not self._running:
             return
 
         try:
             await self.session.send_client_content(
-                turns={"parts": [{"text": text}]}
+                turns=types.Content(
+                    role="user",
+                    parts=[types.Part(text=text)]
+                )
             )
         except Exception as e:
             logger.error(f"Error sending text to Gemini: {e}")
 
     async def send_image(self, image_base64: str, mime_type: str = "image/jpeg"):
         """Send an image to Gemini for vision processing."""
-        if not self.session:
+        if not self.session or not self._running:
             return
 
         try:
             await self.session.send_client_content(
-                turns={"parts": [
-                    {"inline_data": {"mime_type": mime_type, "data": image_base64}}
-                ]}
+                turns=types.Content(
+                    role="user",
+                    parts=[types.Part(
+                        inline_data=types.Blob(
+                            mime_type=mime_type,
+                            data=image_base64
+                        )
+                    )]
+                )
             )
         except Exception as e:
             logger.error(f"Error sending image to Gemini: {e}")
 
     async def send_tool_response(self, function_responses: list):
-        """
-        Send function call results back to Gemini.
-        
-        Args:
-            function_responses: List of types.FunctionResponse objects
-        """
-        if not self.session:
+        """Send function call results back to Gemini."""
+        if not self.session or not self._running:
             return
 
         try:
@@ -190,52 +185,76 @@ class GeminiLiveSession:
                 if not self._running:
                     break
 
-                # Handle audio data
-                if response.data is not None:
-                    await self.on_audio(response.data)
-
-                # Handle tool calls (function calling)
-                if response.tool_call:
-                    for fc in response.tool_call.function_calls:
-                        tool_call_data = {
-                            "id": fc.id,
-                            "name": fc.name,
-                            "args": dict(fc.args) if fc.args else {}
-                        }
-                        logger.info(f"Gemini tool call: {fc.name}({fc.args})")
-                        await self.on_tool_call(tool_call_data)
-
-                # Handle server content (text, transcriptions, turn events)
-                if response.server_content:
-                    sc = response.server_content
-
-                    # Model turn — may contain text parts
-                    if sc.model_turn:
-                        for part in sc.model_turn.parts:
-                            if part.text:
-                                await self.on_text(part.text)
-
-                    # Input transcription (what the user said)
-                    if sc.input_transcription and self.on_transcription:
-                        await self.on_transcription(
-                            sc.input_transcription.text, "user"
-                        )
-
-                    # Output transcription (what the AI said)
-                    if sc.output_transcription and self.on_transcription:
-                        await self.on_transcription(
-                            sc.output_transcription.text, "model"
-                        )
-
-                    # Turn complete
-                    if sc.turn_complete:
-                        await self.on_turn_complete()
-
-                    # Interrupted (user barged in)
-                    if sc.interrupted:
-                        await self.on_interrupted()
+                try:
+                    await self._process_response(response)
+                except Exception as e:
+                    logger.error(f"Error processing response: {e}", exc_info=True)
 
         except asyncio.CancelledError:
             logger.info("Receive loop cancelled")
         except Exception as e:
-            logger.error(f"Error in Gemini receive loop: {e}", exc_info=True)
+            if self._running:
+                logger.error(f"Error in Gemini receive loop: {e}", exc_info=True)
+            else:
+                logger.info("Receive loop ended (session closing)")
+
+    async def _process_response(self, response):
+        """Process a single response from Gemini."""
+
+        # === Audio data ===
+        # response.data gives raw bytes for audio responses
+        if response.data is not None:
+            logger.debug(f"Audio chunk received: {len(response.data)} bytes")
+            await self.on_audio(response.data)
+            return  # Audio chunks don't have other fields typically
+
+        # === Tool calls (function calling) ===
+        if response.tool_call:
+            for fc in response.tool_call.function_calls:
+                tool_call_data = {
+                    "id": fc.id,
+                    "name": fc.name,
+                    "args": dict(fc.args) if fc.args else {}
+                }
+                logger.info(f"Gemini tool call: {fc.name}({fc.args})")
+                await self.on_tool_call(tool_call_data)
+            return
+
+        # === Server content (text, transcriptions, turn events) ===
+        if response.server_content:
+            sc = response.server_content
+
+            # Model turn — may contain text or thought parts
+            if sc.model_turn and sc.model_turn.parts:
+                for part in sc.model_turn.parts:
+                    if hasattr(part, "text") and part.text:
+                        logger.debug(f"Gemini text part: {part.text[:100]}")
+                        await self.on_text(part.text)
+
+                    # Handle inline audio data within model turn
+                    if hasattr(part, "inline_data") and part.inline_data:
+                        if part.inline_data.data:
+                            logger.debug(f"Inline audio: {len(part.inline_data.data)} bytes")
+                            await self.on_audio(part.inline_data.data)
+
+            # Input transcription (what the user said)
+            if self.on_transcription:
+                input_tx = getattr(sc, "input_transcription", None)
+                if input_tx and hasattr(input_tx, "text") and input_tx.text:
+                    logger.debug(f"User transcript: {input_tx.text}")
+                    await self.on_transcription(input_tx.text, "user")
+
+                output_tx = getattr(sc, "output_transcription", None)
+                if output_tx and hasattr(output_tx, "text") and output_tx.text:
+                    logger.debug(f"AI transcript: {output_tx.text}")
+                    await self.on_transcription(output_tx.text, "model")
+
+            # Turn complete
+            if sc.turn_complete:
+                logger.debug("Turn complete")
+                await self.on_turn_complete()
+
+            # Interrupted (user barged in)
+            if sc.interrupted:
+                logger.debug("Turn interrupted by user")
+                await self.on_interrupted()

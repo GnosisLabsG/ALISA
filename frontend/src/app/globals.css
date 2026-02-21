@@ -1,9 +1,27 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
 
-/* Custom animations for ALISA */
+:root {
+  --background: #020617; /* slate-950 */
+  --foreground: #f8fafc; /* slate-50 */
+}
 
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+
+  /* Custom animations */
+  --animate-fade-in: fade-in 0.4s ease-out forwards;
+  --animate-ping-slow: ping-slow 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+/* Custom keyframes */
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -16,7 +34,7 @@
 }
 
 @keyframes ping-slow {
-  0% {
+  0%, 100% {
     transform: scale(1);
     opacity: 0.7;
   }
@@ -24,12 +42,9 @@
     transform: scale(1.1);
     opacity: 0.3;
   }
-  100% {
-    transform: scale(1);
-    opacity: 0.7;
-  }
 }
 
+/* Utility classes for animations */
 .animate-fade-in {
   animation: fade-in 0.4s ease-out forwards;
   opacity: 0;
@@ -57,14 +72,14 @@
   background: rgba(148, 163, 184, 0.4);
 }
 
-/* KaTeX whiteboard table styling */
-.whiteboard-table table {
+/* KaTeX / Whiteboard table styling */
+table {
   width: 100%;
   border-collapse: collapse;
 }
 
-.whiteboard-table th,
-.whiteboard-table td {
+table th,
+table td {
   padding: 8px 12px;
   border: 1px solid rgba(100, 116, 139, 0.3);
   text-align: left;
@@ -72,12 +87,12 @@
   font-size: 0.875rem;
 }
 
-.whiteboard-table th {
+table th {
   background: rgba(51, 65, 85, 0.5);
   color: #e2e8f0;
   font-weight: 600;
 }
 
-.whiteboard-table tr:nth-child(even) {
+table tr:nth-child(even) {
   background: rgba(30, 41, 59, 0.3);
 }

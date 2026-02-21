@@ -4,20 +4,22 @@
  * and audio playback (PCM 16-bit 24kHz mono).
  */
 
-const MIC_SAMPLE_RATE = 16000;
+const TARGET_SAMPLE_RATE = 16000;
 const PLAYBACK_SAMPLE_RATE = 24000;
 
 // ============================================
 // PCM AudioWorklet processor (inline)
+// Captures at native rate, downsamples to 16kHz
 // ============================================
 
 const PCM_PROCESSOR_CODE = `
 class PCMProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.bufferSize = 2048;
-    this.buffer = new Float32Array(this.bufferSize);
-    this.writeIndex = 0;
+    this.targetRate = options.processorOptions?.targetRate || 16000;
+    this.nativeRate = sampleRate; // AudioWorklet global
+    this.ratio = this.nativeRate / this.targetRate;
+    this.buffer = [];
   }
 
   process(inputs) {
@@ -26,22 +28,29 @@ class PCMProcessor extends AudioWorkletProcessor {
 
     const channelData = input[0];
 
+    // Accumulate samples
     for (let i = 0; i < channelData.length; i++) {
-      this.buffer[this.writeIndex++] = channelData[i];
-
-      if (this.writeIndex >= this.bufferSize) {
-        // Convert float32 to int16 PCM
-        const pcm = new Int16Array(this.bufferSize);
-        for (let j = 0; j < this.bufferSize; j++) {
-          const s = Math.max(-1, Math.min(1, this.buffer[j]));
-          pcm[j] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-        }
-
-        this.port.postMessage(pcm.buffer, [pcm.buffer]);
-        this.buffer = new Float32Array(this.bufferSize);
-        this.writeIndex = 0;
-      }
+      this.buffer.push(channelData[i]);
     }
+
+    // When we have enough for a chunk, downsample and send
+    const chunkSize = Math.floor(2048 * this.ratio);
+    while (this.buffer.length >= chunkSize) {
+      const chunk = this.buffer.splice(0, chunkSize);
+      
+      // Downsample by picking samples at intervals
+      const outputLen = Math.floor(chunk.length / this.ratio);
+      const pcm = new Int16Array(outputLen);
+      
+      for (let j = 0; j < outputLen; j++) {
+        const srcIdx = Math.floor(j * this.ratio);
+        const s = Math.max(-1, Math.min(1, chunk[srcIdx]));
+        pcm[j] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+
+      this.port.postMessage(pcm.buffer, [pcm.buffer]);
+    }
+
     return true;
   }
 }
@@ -67,10 +76,9 @@ export class MicrophoneCapture {
   async start(onAudioData: (data: ArrayBuffer) => void): Promise<void> {
     this.onAudioData = onAudioData;
 
-    // Get mic access
+    // Get mic access — let the browser choose its native sample rate
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        sampleRate: MIC_SAMPLE_RATE,
         channelCount: 1,
         echoCancellation: true,
         noiseSuppression: true,
@@ -78,8 +86,10 @@ export class MicrophoneCapture {
       },
     });
 
-    // Create AudioContext at 16kHz
-    this.audioContext = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
+    // Create AudioContext at the browser's native sample rate
+    this.audioContext = new AudioContext();
+
+    console.log(`[Audio] Native sample rate: ${this.audioContext.sampleRate}Hz, target: ${TARGET_SAMPLE_RATE}Hz`);
 
     // Register the PCM processor worklet
     const blob = new Blob([PCM_PROCESSOR_CODE], { type: "application/javascript" });
@@ -87,9 +97,13 @@ export class MicrophoneCapture {
     await this.audioContext.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
 
-    // Create source and processor nodes
+    // Create source from mic stream (at native rate)
     this.sourceNode = this.audioContext.createMediaStreamSource(this.stream);
-    this.workletNode = new AudioWorkletNode(this.audioContext, "pcm-processor");
+
+    // Create processor with target rate info
+    this.workletNode = new AudioWorkletNode(this.audioContext, "pcm-processor", {
+      processorOptions: { targetRate: TARGET_SAMPLE_RATE },
+    });
 
     // Handle PCM data from worklet
     this.workletNode.port.onmessage = (event: MessageEvent) => {
@@ -98,9 +112,8 @@ export class MicrophoneCapture {
       }
     };
 
-    // Connect: mic → processor
+    // Connect: mic → processor (don't connect to destination)
     this.sourceNode.connect(this.workletNode);
-    // Don't connect to destination — we don't want to hear ourselves
   }
 
   /**
@@ -134,7 +147,6 @@ export class MicrophoneCapture {
 export class AudioPlayer {
   private audioContext: AudioContext | null = null;
   private nextStartTime: number = 0;
-  private isPlaying: boolean = false;
 
   constructor() {
     this.audioContext = new AudioContext({ sampleRate: PLAYBACK_SAMPLE_RATE });
@@ -173,13 +185,6 @@ export class AudioPlayer {
     source.start(startTime);
 
     this.nextStartTime = startTime + buffer.duration;
-    this.isPlaying = true;
-
-    source.onended = () => {
-      if (this.audioContext && this.audioContext.currentTime >= this.nextStartTime) {
-        this.isPlaying = false;
-      }
-    };
   }
 
   /**
@@ -188,11 +193,9 @@ export class AudioPlayer {
   interrupt(): void {
     if (!this.audioContext) return;
 
-    // Close and recreate context to kill all scheduled audio
     const oldCtx = this.audioContext;
     this.audioContext = new AudioContext({ sampleRate: PLAYBACK_SAMPLE_RATE });
     this.nextStartTime = 0;
-    this.isPlaying = false;
     oldCtx.close();
   }
 
