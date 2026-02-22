@@ -5,6 +5,7 @@
 // - Audio capture + playback (via AudioEngine)
 // - Volume monitoring (via VolumeMonitor)
 // - Tool call handling (search_knowledge_base, show_whiteboard, etc.)
+// - Mid-session document upload
 // - Session state management
 
 "use client";
@@ -19,6 +20,7 @@ import type {
   LiveSessionState,
   UseLiveSessionReturn,
   WhiteboardContent,
+  DocumentUploadStatus,
 } from "./useLiveSession.types";
 
 export function useLiveSession(): UseLiveSessionReturn {
@@ -33,6 +35,8 @@ export function useLiveSession(): UseLiveSessionReturn {
   const [showCameraUI, setShowCameraUI] = useState(false);
   const [cameraUIMessage, setCameraUIMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [documentUploadStatus, setDocumentUploadStatus] = useState<DocumentUploadStatus>(null);
+  const [documentUploadError, setDocumentUploadError] = useState<string | null>(null);
 
   // --- Refs ---
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -232,12 +236,20 @@ export function useLiveSession(): UseLiveSessionReturn {
       setStatus("connecting");
       await client.connect();
 
-      // 5. Start mic capture
+      // 5. Prime the model — give it a moment to fully register tools
+      // Without this, tool calls on the very first turn can fail
+      // with "Operation is not implemented" on cold starts
+      client.sendText(
+        "[SYSTEM: Session started. Greet the student briefly and let them know you're ready to help.]"
+      );
+      await new Promise((r) => setTimeout(r, 1000));
+
+      // 6. Start mic capture
       await audio.startMic((base64) => {
         client.sendAudio(base64);
       });
 
-      // 6. Start volume monitor
+      // 7. Start volume monitor
       if (audio.context && audio.micSourceNode) {
         const vol = new VolumeMonitor();
         vol.start(audio.context, audio.micSourceNode, setMicLevel);
@@ -349,6 +361,84 @@ export function useLiveSession(): UseLiveSessionReturn {
     );
   }, []);
 
+  // --- Mid-session document upload (full pipeline) ---
+  const uploadDocument = useCallback(async (file: File) => {
+    setDocumentUploadStatus("uploading");
+    setDocumentUploadError(null);
+    setShowUploadUI(false);
+
+    // Tell Gemini the student is uploading so it can say filler
+    clientRef.current?.sendText(
+      `[SYSTEM: The student is uploading a document called "${file.name}". ` +
+        `Say something brief like "Let me take a look at that" or "One moment while I read through this." ` +
+        `Do NOT say you can't see files. The system is processing it.]`
+    );
+
+    try {
+      // Build FormData
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("sessionId", sessionIdRef.current);
+      formData.append("namespace", namespaceRef.current);
+
+      // Optimistic status updates based on timing
+      // Conversion typically takes longest, then indexing
+      const conversionTimer = setTimeout(() => {
+        setDocumentUploadStatus("converting");
+      }, 1500);
+
+      const indexingTimer = setTimeout(() => {
+        setDocumentUploadStatus("indexing");
+      }, 10000);
+
+      const res = await fetch("/api/documents/upload", {
+        method: "POST",
+        body: formData,
+      });
+
+      clearTimeout(conversionTimer);
+      clearTimeout(indexingTimer);
+
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error || "Upload failed");
+      }
+
+      const result = await res.json();
+
+      setDocumentUploadStatus("done");
+
+      // Notify Gemini that the document is ready
+      clientRef.current?.sendText(
+        `[SYSTEM: Document "${result.title || result.fileName}" has been processed and indexed. ` +
+          `${result.chunkCount} sections are now searchable. ` +
+          `Use search_knowledge_base to find information from this document. ` +
+          `Let the student know their document is ready.]`
+      );
+
+      // Auto-clear "done" status after a few seconds
+      setTimeout(() => {
+        setDocumentUploadStatus(null);
+      }, 3000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Upload failed";
+      console.error("[useLiveSession] Upload error:", err);
+      setDocumentUploadStatus("error");
+      setDocumentUploadError(msg);
+
+      // Tell Gemini the upload failed
+      clientRef.current?.sendText(
+        `[SYSTEM: Document upload failed: ${msg}. Let the student know and offer to try again.]`
+      );
+    }
+  }, []);
+
+  // --- Clear upload status ---
+  const clearUploadStatus = useCallback(() => {
+    setDocumentUploadStatus(null);
+    setDocumentUploadError(null);
+  }, []);
+
   return {
     status,
     aiState,
@@ -360,6 +450,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     showCameraUI,
     cameraUIMessage,
     error,
+    documentUploadStatus,
+    documentUploadError,
     startSession,
     connectWithData,
     endSession,
@@ -369,5 +461,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     dismissCameraUI,
     onDocumentUploaded,
     onImageCaptured,
+    uploadDocument,
+    clearUploadStatus,
   };
 }

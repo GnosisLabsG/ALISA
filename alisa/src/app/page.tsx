@@ -17,7 +17,7 @@ import { setPendingSession } from "@/lib/session/store";
 // -----------------------------------------------
 // Mock documents — replace with Supabase fetch
 // -----------------------------------------------
-const MOCK_DOCUMENTS: DocumentItem[] = [
+const INITIAL_DOCUMENTS: DocumentItem[] = [
   {
     id: "doc-1",
     name: "Calculus Fundamentals",
@@ -54,10 +54,20 @@ const MOCK_DOCUMENTS: DocumentItem[] = [
 
 const SOURCE_NAMESPACE = "alisa-docs"; // Replace with your Pinecone namespace
 
+// Map file extensions to DocumentItem type
+function getFileType(name: string): DocumentItem["type"] {
+  const ext = name.split(".").pop()?.toLowerCase();
+  if (ext === "pdf") return "pdf";
+  if (ext === "docx") return "docx";
+  if (ext === "md") return "md";
+  return "txt";
+}
+
 export default function LandingPage() {
   const router = useRouter();
 
   // --- State ---
+  const [documents, setDocuments] = useState<DocumentItem[]>(INITIAL_DOCUMENTS);
   const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
   const [voice, setVoice] = useState("Puck");
   const [buttonState, setButtonState] = useState<StartButtonState>("idle");
@@ -66,35 +76,80 @@ export default function LandingPage() {
   const [uploadProgress, setUploadProgress] = useState("");
 
   // --- Handle pre-session document upload ---
-  const handleFileUploaded = useCallback(async (file: File) => {
-    setIsUploading(true);
-    setUploadProgress("Converting document...");
+  const handleFileUploaded = useCallback(
+    async (file: File) => {
+      setIsUploading(true);
+      setUploadProgress("Uploading document...");
 
-    try {
-      // TODO: Call /api/documents/upload which triggers Modal pipeline
-      // For now, simulate the processing
-      await new Promise((r) => setTimeout(r, 2000));
-      setUploadProgress("Chunking and indexing...");
-      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        // We use a temporary ID for the Supabase storage path.
+        // Documents go into the shared namespace so they're available across sessions.
+        const uploadSessionId = `pre-${Date.now()}`;
 
-      // After upload, add to documents list and select it
-      // This will be replaced with real Supabase integration
-      setUploadOpen(false);
-      setButtonState("ready");
-    } catch (err) {
-      console.error("Upload failed:", err);
-    } finally {
-      setIsUploading(false);
-      setUploadProgress("");
-    }
-  }, []);
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("sessionId", uploadSessionId);
+        formData.append("namespace", SOURCE_NAMESPACE);
+
+        // Optimistic progress updates
+        const convertTimer = setTimeout(() => {
+          setUploadProgress("Converting to text...");
+        }, 2000);
+
+        const indexTimer = setTimeout(() => {
+          setUploadProgress("Indexing for search...");
+        }, 12000);
+
+        const res = await fetch("/api/documents/upload", {
+          method: "POST",
+          body: formData,
+        });
+
+        clearTimeout(convertTimer);
+        clearTimeout(indexTimer);
+
+        if (!res.ok) {
+          const data = await res.json();
+          throw new Error(data.error || "Upload failed");
+        }
+
+        const result = await res.json();
+
+        // Add new document to the list and auto-select it
+        const newDoc: DocumentItem = {
+          id: result.documentId,
+          name: result.title || result.fileName,
+          description: `Uploaded just now — ${result.chunkCount} sections indexed`,
+          type: getFileType(result.fileName),
+          category: "default",
+          chunkCount: result.chunkCount,
+        };
+
+        setDocuments((prev) => [newDoc, ...prev]);
+        setSelectedDocs((prev) => [...prev, result.documentId]);
+
+        setUploadOpen(false);
+        setButtonState("ready");
+      } catch (err) {
+        console.error("Upload failed:", err);
+        setUploadProgress(
+          err instanceof Error ? `Error: ${err.message}` : "Upload failed. Please try again."
+        );
+        // Keep dialog open so user can see the error and retry
+        await new Promise((r) => setTimeout(r, 3000));
+      } finally {
+        setIsUploading(false);
+        setUploadProgress("");
+      }
+    },
+    []
+  );
 
   // --- Start session ---
   const handleStart = useCallback(async () => {
     setButtonState("starting");
 
     try {
-      // Call backend to create session and get config
       const res = await fetch("/api/session/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -110,13 +165,11 @@ export default function LandingPage() {
 
       const data = await res.json();
 
-      // Store session data for the session page to pick up
       setPendingSession({
         ...data,
         sourceNamespace: SOURCE_NAMESPACE,
       });
 
-      // Navigate to session page
       router.push(`/session/${data.sessionId}`);
     } catch (err) {
       console.error("Start session failed:", err);
@@ -171,7 +224,7 @@ export default function LandingPage() {
 
         {/* Document selector */}
         <DocumentSelector
-          documents={MOCK_DOCUMENTS}
+          documents={documents}
           selectedIds={selectedDocs}
           onSelectionChange={setSelectedDocs}
           onUploadClick={() => setUploadOpen(true)}

@@ -11,6 +11,7 @@
   "dependencies": {
     "@google/genai": "^1.42.0",
     "@pinecone-database/pinecone": "^7.1.0",
+    "@supabase/supabase-js": "^2.97.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "katex": "^0.16.28",

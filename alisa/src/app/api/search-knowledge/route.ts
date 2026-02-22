@@ -21,6 +21,13 @@ interface SearchRequest {
   namespace: string;
 }
 
+/** Safely get headings as a string, handling both array and string formats */
+function getHeadingsString(headings: unknown): string {
+  if (Array.isArray(headings)) return headings.join(" > ") || "General";
+  if (typeof headings === "string") return headings || "General";
+  return "General";
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body: SearchRequest = await req.json();
@@ -65,8 +72,7 @@ export async function POST(req: NextRequest) {
     // Step 4: Format chunks for Gemini
     // Preserve <image-link>, $$LaTeX$$, and <table> markup
     const chunks = reranked.map((r, i) => {
-      const headings =
-        (r.metadata?.headings as string[])?.join(" > ") || "General";
+      const headings = getHeadingsString(r.metadata?.headings);
 
       return {
         index: i + 1,

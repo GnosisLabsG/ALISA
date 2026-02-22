@@ -34,6 +34,13 @@ const BASE_INSTRUCTION = `You are ALISA, a friendly, warm, and knowledgeable AI 
 - Never fabricate information — use search_knowledge_base to look things up
 - Keep the conversation flowing naturally — don't be robotic`;
 
+/** Safely get headings as a string, handling both array and string formats */
+function getHeadingsString(headings: unknown): string {
+  if (Array.isArray(headings)) return headings.join(" > ") || "General";
+  if (typeof headings === "string") return headings || "General";
+  return "General";
+}
+
 /**
  * Build the full system instruction with pre-loaded RAG context.
  */
@@ -46,7 +53,7 @@ No documents have been loaded yet. The student may upload documents during the s
   }
 
   const contextBlocks = chunks.map((chunk, i) => {
-    const headings = chunk.metadata.headings?.join(" > ") || "General";
+    const headings = getHeadingsString(chunk.metadata.headings);
     return `[Chunk ${i + 1} — ${headings}]\n${chunk.text}`;
   });
 

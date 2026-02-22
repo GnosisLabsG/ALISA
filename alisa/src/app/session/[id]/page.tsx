@@ -11,8 +11,30 @@ import {
   SessionControls,
   SessionHeader,
   SessionOverlay,
+  Whiteboard,
 } from "@/components/session";
+import {
+  X,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  FileText,
+  Upload,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
+import type { DocumentUploadStatus } from "@/hooks/useLiveSession.types";
+
+// Upload status display config
+const uploadStatusConfig: Record<
+  NonNullable<DocumentUploadStatus>,
+  { label: string; color: string }
+> = {
+  uploading: { label: "Uploading document...", color: "text-blue-500" },
+  converting: { label: "Converting to text...", color: "text-blue-500" },
+  indexing: { label: "Indexing for search...", color: "text-blue-500" },
+  done: { label: "Document ready!", color: "text-emerald-500" },
+  error: { label: "Upload failed", color: "text-red-500" },
+};
 
 export default function SessionPage() {
   const { id } = useParams<{ id: string }>();
@@ -22,6 +44,7 @@ export default function SessionPage() {
   const sessionDataRef = useRef<SessionData | null>(null);
   const initRef = useRef(false);
   const [manualWhiteboard, setManualWhiteboard] = useState(false);
+  const [mobileWBOpen, setMobileWBOpen] = useState(false);
 
   // --- Consume pending session data and connect ---
   useEffect(() => {
@@ -39,15 +62,28 @@ export default function SessionPage() {
   }, [id, router, session]);
 
   // --- Whiteboard visibility ---
-  const whiteboardVisible = session.whiteboard !== null || manualWhiteboard;
+  const hasContent = session.whiteboard !== null;
+  const whiteboardVisible = hasContent || manualWhiteboard;
+
+  useEffect(() => {
+    if (hasContent) setMobileWBOpen(true);
+  }, [hasContent]);
 
   const handleToggleWhiteboard = useCallback(() => {
-    if (session.whiteboard) {
+    if (hasContent) {
       session.dismissWhiteboard();
       setManualWhiteboard(false);
+      setMobileWBOpen(false);
     } else {
       setManualWhiteboard((v) => !v);
+      setMobileWBOpen((v) => !v);
     }
+  }, [hasContent, session]);
+
+  const handleCloseWhiteboard = useCallback(() => {
+    session.dismissWhiteboard();
+    setManualWhiteboard(false);
+    setMobileWBOpen(false);
   }, [session]);
 
   // --- End session ---
@@ -75,14 +111,37 @@ export default function SessionPage() {
     session.sendText("I want to upload a document.");
   }, [session]);
 
+  // --- Handle file selection in upload overlay ---
+  const handleFileSelected = useCallback(
+    (file: File) => {
+      session.uploadDocument(file);
+    },
+    [session]
+  );
+
+  // Whether upload is actively processing
+  const isUploadBusy =
+    session.documentUploadStatus === "uploading" ||
+    session.documentUploadStatus === "converting" ||
+    session.documentUploadStatus === "indexing";
+
   return (
     <div className="relative flex h-dvh flex-col overflow-hidden bg-white dark:bg-zinc-950">
       {/* Header */}
       <SessionHeader status={session.status} onBack={handleBack} />
 
+      {/* Document upload progress toast */}
+      {session.documentUploadStatus && (
+        <UploadProgressToast
+          status={session.documentUploadStatus}
+          error={session.documentUploadError}
+          onDismiss={session.clearUploadStatus}
+        />
+      )}
+
       {/* Main content area */}
       <div className="relative flex flex-1 overflow-hidden">
-        {/* Voice area — centers when no whiteboard, shifts left when whiteboard shows */}
+        {/* Voice area */}
         <div
           className={cn(
             "flex flex-1 flex-col items-center justify-center gap-10 transition-all duration-500",
@@ -103,7 +162,7 @@ export default function SessionPage() {
           />
         </div>
 
-        {/* Whiteboard area — slides in from right */}
+        {/* Desktop whiteboard */}
         {whiteboardVisible && (
           <div
             className={cn(
@@ -116,24 +175,55 @@ export default function SessionPage() {
                 {session.whiteboard?.title || "Whiteboard"}
               </h2>
               <button
-                onClick={() => {
-                  session.dismissWhiteboard();
-                  setManualWhiteboard(false);
-                }}
-                className="text-xs text-zinc-400 hover:text-zinc-600"
+                onClick={handleCloseWhiteboard}
+                className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
               >
-                Close
+                <X className="h-4 w-4" />
               </button>
             </div>
-
             <div className="flex-1 overflow-auto p-6">
               {session.whiteboard ? (
-                <WhiteboardPreview content={session.whiteboard} />
+                <Whiteboard content={session.whiteboard} />
               ) : (
                 <div className="flex h-full items-center justify-center text-sm text-zinc-400">
                   ALISA will show content here when explaining visually
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Mobile whiteboard bottom sheet */}
+        {mobileWBOpen && (
+          <div className="absolute inset-0 z-30 flex flex-col sm:hidden">
+            <div
+              className="flex-1 bg-black/20 backdrop-blur-[2px]"
+              onClick={handleCloseWhiteboard}
+            />
+            <div
+              className="animate-in slide-in-from-bottom duration-300 rounded-t-2xl border-t border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+              style={{ maxHeight: "70dvh" }}
+            >
+              <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
+                <h2 className="text-sm font-medium">
+                  {session.whiteboard?.title || "Whiteboard"}
+                </h2>
+                <button
+                  onClick={handleCloseWhiteboard}
+                  className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="overflow-auto p-5" style={{ maxHeight: "calc(70dvh - 49px)" }}>
+                {session.whiteboard ? (
+                  <Whiteboard content={session.whiteboard} />
+                ) : (
+                  <p className="py-12 text-center text-sm text-zinc-400">
+                    ALISA will show content here when explaining visually
+                  </p>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -146,31 +236,35 @@ export default function SessionPage() {
             <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
               {session.uploadUIMessage}
             </p>
-            <div className="flex gap-2">
-              <button
-                onClick={session.dismissUploadUI}
-                className="flex-1 rounded-lg border border-zinc-200 px-4 py-2 text-sm hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-              >
-                Cancel
-              </button>
-              <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-500 px-4 py-2 text-sm text-white hover:bg-blue-600">
-                Choose file
-                <input
-                  type="file"
-                  className="hidden"
-                  accept=".pdf,.docx,.txt,.md"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      // TODO: Process file through Modal pipeline (Step 9)
-                      session.onDocumentUploaded(
-                        `Uploaded ${file.name}`
-                      );
-                    }
-                  }}
-                />
-              </label>
-            </div>
+
+            {isUploadBusy ? (
+              <div className="flex items-center gap-2 py-2 text-sm text-blue-500">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {uploadStatusConfig[session.documentUploadStatus!]?.label}
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <button
+                  onClick={session.dismissUploadUI}
+                  className="flex-1 rounded-lg border border-zinc-200 px-4 py-2 text-sm hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+                <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-500 px-4 py-2 text-sm text-white hover:bg-blue-600">
+                  <Upload className="h-4 w-4" />
+                  Choose file
+                  <input
+                    type="file"
+                    className="hidden"
+                    accept=".pdf,.docx,.txt,.md"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleFileSelected(file);
+                    }}
+                  />
+                </label>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -224,51 +318,45 @@ export default function SessionPage() {
   );
 }
 
-// --- Whiteboard content preview (placeholder until Step 8) ---
+// -----------------------------------------------
+// Upload progress toast — sits below header
+// -----------------------------------------------
 
-function WhiteboardPreview({
-  content,
+function UploadProgressToast({
+  status,
+  error,
+  onDismiss,
 }: {
-  content: { contentType: string; content: string; title?: string };
+  status: NonNullable<DocumentUploadStatus>;
+  error: string | null;
+  onDismiss: () => void;
 }) {
-  switch (content.contentType) {
-    case "image":
-      return (
-        <img
-          src={content.content}
-          alt={content.title || "Document image"}
-          className="max-w-full rounded-lg"
-        />
-      );
-    case "table":
-      return (
-        <div
-          className="overflow-auto text-sm [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-zinc-200 [&_td]:px-3 [&_td]:py-2 [&_th]:border [&_th]:border-zinc-200 [&_th]:bg-zinc-50 [&_th]:px-3 [&_th]:py-2 [&_th]:text-left [&_th]:font-medium dark:[&_td]:border-zinc-700 dark:[&_th]:border-zinc-700 dark:[&_th]:bg-zinc-800"
-          dangerouslySetInnerHTML={{ __html: content.content }}
-        />
-      );
-    case "latex":
-      // Placeholder — full KaTeX rendering in Step 8
-      return (
-        <div className="rounded-lg bg-zinc-50 p-6 font-mono text-sm dark:bg-zinc-900">
-          {content.content}
+  const cfg = uploadStatusConfig[status];
+  const isActive = status === "uploading" || status === "converting" || status === "indexing";
+
+  return (
+    <div className="absolute left-1/2 top-14 z-30 -translate-x-1/2 animate-in fade-in slide-in-from-top-2 duration-200">
+      <div className="flex items-center gap-2.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+        {isActive && <Loader2 className="h-4 w-4 animate-spin text-blue-500" />}
+        {status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
+        {status === "error" && <AlertCircle className="h-4 w-4 text-red-500" />}
+
+        <div className="flex flex-col">
+          <span className={cn("text-sm font-medium", cfg.color)}>{cfg.label}</span>
+          {status === "error" && error && (
+            <span className="text-xs text-red-400">{error}</span>
+          )}
         </div>
-      );
-    case "code":
-      return (
-        <pre className="overflow-auto rounded-lg bg-zinc-900 p-4 text-sm text-zinc-100">
-          <code>{content.content}</code>
-        </pre>
-      );
-    case "steps":
-      return (
-        <div className="prose prose-sm dark:prose-invert max-w-none">
-          {content.content.split("\n").map((line, i) => (
-            <p key={i}>{line}</p>
-          ))}
-        </div>
-      );
-    default:
-      return <p className="text-sm text-zinc-500">{content.content}</p>;
-  }
+
+        {!isActive && (
+          <button
+            onClick={onDismiss}
+            className="ml-2 rounded-md p-0.5 text-zinc-400 hover:text-zinc-600"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
 }
