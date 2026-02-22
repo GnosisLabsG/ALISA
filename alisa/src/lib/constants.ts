@@ -13,6 +13,11 @@ export const PLAYBACK_SAMPLE_RATE = 24000;
 export const PRELOAD_CHUNK_COUNT = 20;
 export const SEARCH_CHUNK_COUNT = 5;
 
+// Auto-reconnect on 1008/1011
+export const MAX_RECONNECT_ATTEMPTS = 3;
+export const RECONNECT_BASE_DELAY_MS = 1000;
+export const RECONNECT_CODES = [1008, 1011];
+
 // Document upload
 export const SUPABASE_BUCKET = "documents";
 export const EMBEDDING_BATCH_SIZE = 50;

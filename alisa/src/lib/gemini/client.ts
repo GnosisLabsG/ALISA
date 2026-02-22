@@ -20,6 +20,7 @@ const WS_BASE = "wss://generativelanguage.googleapis.com";
  * Handles connection, message framing, and event dispatch.
  *
  * Supports both API key (free plan) and ephemeral token (paid plan) auth.
+ * Supports session resumption via resumption handles.
  *
  * Usage:
  *   const client = new GeminiLiveClient(config);
@@ -32,8 +33,10 @@ export class GeminiLiveClient {
   private ws: WebSocket | null = null;
   private config: GeminiLiveConfig;
   private handlers: Set<EventHandler> = new Set();
-  private resumptionHandle: string | null = null;
+  private _resumptionHandle: string | null = null;
   private _isConnected = false;
+  private _lastCloseCode: number | null = null;
+  private _lastCloseReason: string | null = null;
 
   constructor(config: GeminiLiveConfig) {
     this.config = config;
@@ -41,6 +44,21 @@ export class GeminiLiveClient {
 
   get isConnected() {
     return this._isConnected;
+  }
+
+  /** The most recent resumption handle from the server. */
+  get resumptionHandle() {
+    return this._resumptionHandle;
+  }
+
+  /** The WebSocket close code from the last disconnect. */
+  get lastCloseCode() {
+    return this._lastCloseCode;
+  }
+
+  /** The WebSocket close reason from the last disconnect. */
+  get lastCloseReason() {
+    return this._lastCloseReason;
   }
 
   // --- Event system ---
@@ -62,21 +80,30 @@ export class GeminiLiveClient {
 
   // --- Connection ---
 
-  async connect(): Promise<void> {
+  /**
+   * Connect to Gemini Live API.
+   * @param resumptionHandle - Optional handle to resume a previous session.
+   */
+  async connect(resumptionHandle?: string): Promise<void> {
+    // Store the handle if provided (for use in sendSetup)
+    if (resumptionHandle) {
+      this._resumptionHandle = resumptionHandle;
+    }
+
     return new Promise((resolve, reject) => {
       const wsUrl = `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent?key=${this.config.apiKey}`;
 
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
-        this.sendSetup();
+        this.sendSetup(resumptionHandle);
       };
 
       this.ws.onmessage = (event) => {
         this.handleMessage(event.data, resolve);
       };
 
-      this.ws.onerror = (e) => {
+      this.ws.onerror = () => {
         const err = new Error("WebSocket error");
         this.emit({ type: "error", error: err });
         reject(err);
@@ -84,9 +111,12 @@ export class GeminiLiveClient {
 
       this.ws.onclose = (e) => {
         this._isConnected = false;
+        this._lastCloseCode = e.code;
+        this._lastCloseReason = e.reason || "Connection closed";
         this.emit({
           type: "disconnected",
           reason: e.reason || "Connection closed",
+          code: e.code,
         });
       };
     });
@@ -102,7 +132,7 @@ export class GeminiLiveClient {
 
   // --- Send the initial setup message ---
 
-  private sendSetup() {
+  private sendSetup(resumptionHandle?: string) {
     const setup: SetupMessage = {
       setup: {
         model: `models/${this.config.model}`,
@@ -110,7 +140,9 @@ export class GeminiLiveClient {
           responseModalities: ["AUDIO"],
           temperature: this.config.temperature ?? 0.7,
         },
-        sessionResumption: {},
+        sessionResumption: resumptionHandle
+          ? { handle: resumptionHandle }
+          : {},
       },
     };
 
@@ -179,10 +211,10 @@ export class GeminiLiveClient {
 
     // Session resumption
     if (msg.sessionResumptionUpdate?.newHandle) {
-      this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
+      this._resumptionHandle = msg.sessionResumptionUpdate.newHandle;
       this.emit({
         type: "session_resumption",
-        handle: this.resumptionHandle,
+        handle: this._resumptionHandle,
       });
     }
 

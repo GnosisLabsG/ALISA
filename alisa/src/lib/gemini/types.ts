@@ -47,7 +47,7 @@ export interface SetupMessage {
     };
     systemInstruction?: { parts: { text: string }[] };
     tools?: Tool[];
-    sessionResumption?: Record<string, never>;
+    sessionResumption?: { handle?: string } | Record<string, never>;
   };
 }
 
@@ -119,7 +119,7 @@ export interface ServerMessage {
 
 export type GeminiLiveEvent =
   | { type: "connected" }
-  | { type: "disconnected"; reason?: string }
+  | { type: "disconnected"; reason?: string; code?: number }
   | { type: "audio"; data: ArrayBuffer }
   | { type: "text"; text: string }
   | { type: "interrupted" }
