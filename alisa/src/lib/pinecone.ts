@@ -58,3 +58,25 @@ export async function queryPinecone(
     metadata: (m.metadata as PineconeChunk["metadata"]) || {},
   }));
 }
+
+/**
+ * Delete all vectors in a namespace.
+ * Called when a session ends to clean up session-scoped data.
+ */
+export async function deleteNamespace(namespace: string): Promise<void> {
+  try {
+    const index = getIndex();
+    const ns = index.namespace(namespace);
+    await ns.deleteAll();
+    console.log(`[pinecone] Deleted namespace: ${namespace}`);
+  } catch (err: unknown) {
+    // Pinecone returns 404 if namespace is already empty — safe to ignore
+    const isPinecone404 =
+      err instanceof Error && err.constructor.name === "PineconeNotFoundError";
+    if (isPinecone404) {
+      console.log(`[pinecone] Namespace already empty: ${namespace}`);
+    } else {
+      throw err;
+    }
+  }
+}

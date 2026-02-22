@@ -108,10 +108,7 @@ export default function SessionPage() {
     session.connectWithData(data);
   }, [session, router]);
 
-  const handleUploadFromControls = useCallback(() => {
-    session.sendText("I want to upload a document.");
-  }, [session]);
-
+  // --- File selected from inline upload button ---
   const handleFileSelected = useCallback(
     (file: File) => {
       session.uploadDocument(file);
@@ -158,12 +155,23 @@ export default function SessionPage() {
             micLevel={session.micLevel}
             compact={whiteboardVisible}
           />
-          <SessionControls
-            onEnd={handleEnd}
-            onUpload={handleUploadFromControls}
-            whiteboardVisible={whiteboardVisible}
-            onToggleWhiteboard={handleToggleWhiteboard}
-          />
+
+          <div className="flex flex-col items-center gap-4">
+            <SessionControls
+              onEnd={handleEnd}
+              whiteboardVisible={whiteboardVisible}
+              onToggleWhiteboard={handleToggleWhiteboard}
+            />
+
+            {/* Inline upload button — appears when AI triggers show_upload_ui */}
+            <InlineUploadButton
+              visible={session.showUploadUI}
+              message={session.uploadUIMessage}
+              disabled={isUploadBusy}
+              onFileSelected={handleFileSelected}
+              onDismiss={session.dismissUploadUI}
+            />
+          </div>
         </div>
 
         {/* Desktop whiteboard */}
@@ -246,46 +254,7 @@ export default function SessionPage() {
         )}
       </div>
 
-      {/* Upload UI overlay */}
-      {session.showUploadUI && (
-        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
-          <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-zinc-900">
-            <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
-              {session.uploadUIMessage}
-            </p>
-            {isUploadBusy ? (
-              <div className="flex items-center gap-2 py-2 text-sm text-blue-500">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {uploadStatusConfig[session.documentUploadStatus!]?.label}
-              </div>
-            ) : (
-              <div className="flex gap-2">
-                <button
-                  onClick={session.dismissUploadUI}
-                  className="flex-1 rounded-lg border border-zinc-200 px-4 py-2 text-sm hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                >
-                  Cancel
-                </button>
-                <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-500 px-4 py-2 text-sm text-white hover:bg-blue-600">
-                  <Upload className="h-4 w-4" />
-                  Choose file
-                  <input
-                    type="file"
-                    className="hidden"
-                    accept=".pdf,.docx,.txt,.md"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) handleFileSelected(file);
-                    }}
-                  />
-                </label>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Camera UI overlay */}
+      {/* Camera UI overlay — kept as blocking since it requires user focus */}
       {session.showCameraUI && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
           <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-zinc-900">
@@ -330,6 +299,60 @@ export default function SessionPage() {
         onRetry={handleRetry}
         onBack={handleBack}
       />
+    </div>
+  );
+}
+
+// --- Inline upload button (non-blocking, animated) ---
+
+function InlineUploadButton({
+  visible,
+  message,
+  disabled,
+  onFileSelected,
+  onDismiss,
+}: {
+  visible: boolean;
+  message: string;
+  disabled: boolean;
+  onFileSelected: (file: File) => void;
+  onDismiss: () => void;
+}) {
+  if (!visible) return null;
+
+  return (
+    <div className="animate-in fade-in slide-in-from-bottom-3 duration-300">
+      <div className="flex items-center gap-2 rounded-2xl border border-zinc-200 bg-white px-4 py-3 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+        <p className="text-xs text-zinc-500 max-w-[160px]">{message}</p>
+
+        <label
+          className={cn(
+            "flex cursor-pointer items-center gap-2 rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600",
+            disabled && "pointer-events-none opacity-50"
+          )}
+        >
+          <Upload className="h-4 w-4" />
+          Upload
+          <input
+            type="file"
+            className="hidden"
+            accept=".pdf,.docx,.txt,.md"
+            disabled={disabled}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onFileSelected(file);
+            }}
+          />
+        </label>
+
+        <button
+          onClick={onDismiss}
+          className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
+          title="Dismiss"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
     </div>
   );
 }

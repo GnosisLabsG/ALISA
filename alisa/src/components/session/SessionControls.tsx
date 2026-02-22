@@ -2,36 +2,23 @@
 
 "use client";
 
-import { PhoneOff, Upload, PanelRightOpen, PanelRightClose } from "lucide-react";
+import { PhoneOff, PanelRightOpen, PanelRightClose } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 interface SessionControlsProps {
   onEnd: () => void;
-  onUpload: () => void;
   whiteboardVisible: boolean;
   onToggleWhiteboard: () => void;
 }
 
 export function SessionControls({
   onEnd,
-  onUpload,
   whiteboardVisible,
   onToggleWhiteboard,
 }: SessionControlsProps) {
   return (
     <div className="flex items-center justify-center gap-3">
-      {/* Upload document */}
-      <Button
-        variant="outline"
-        size="icon"
-        onClick={onUpload}
-        className="h-11 w-11 rounded-full border-zinc-200 dark:border-zinc-700"
-        title="Upload a document"
-      >
-        <Upload className="h-4 w-4" />
-      </Button>
-
       {/* End session */}
       <Button
         variant="destructive"

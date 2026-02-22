@@ -20,6 +20,9 @@ import {
   RECONNECT_CODES,
 } from "@/lib/constants";
 
+// Auto-dismiss upload UI after this many ms if no file is selected
+const UPLOAD_UI_AUTO_DISMISS_MS = 30_000;
+
 // --- Whiteboard serializer for get_whiteboard_contents ---
 
 function serializeWhiteboard(items: WhiteboardItem[]): string {
@@ -29,7 +32,6 @@ function serializeWhiteboard(items: WhiteboardItem[]): string {
     .map((item, i) => {
       const label = `Item ${i + 1} (${item.contentType})`;
       const title = item.title ? ` — "${item.title}"` : "";
-      // For images, just include the URL; for everything else, include full content
       const body =
         item.contentType === "image"
           ? `[Image: ${item.content}]`
@@ -63,6 +65,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const namespaceRef = useRef<string>("");
   const statusRef = useRef<LiveSessionState["status"]>("idle");
   const whiteboardRef = useRef<WhiteboardItem[]>([]);
+  const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Reconnection state
   const reconnectAttemptRef = useRef(0);
@@ -91,10 +94,33 @@ export function useLiveSession(): UseLiveSessionReturn {
       clientRef.current?.disconnect();
       audioRef.current?.destroy();
       volumeRef.current?.stop();
+      if (uploadDismissTimerRef.current) clearTimeout(uploadDismissTimerRef.current);
     };
   }, []);
 
-  // --- Tool call handler ---
+  // --- Upload UI helpers via refs (safe to call from stale closures) ---
+
+  const showUploadButtonRef = useRef((message: string) => {
+    if (uploadDismissTimerRef.current) clearTimeout(uploadDismissTimerRef.current);
+    setShowUploadUI(true);
+    setUploadUIMessage(message);
+    uploadDismissTimerRef.current = setTimeout(() => {
+      setShowUploadUI(false);
+      setUploadUIMessage("");
+      uploadDismissTimerRef.current = null;
+    }, UPLOAD_UI_AUTO_DISMISS_MS);
+  });
+
+  const hideUploadButtonRef = useRef(() => {
+    if (uploadDismissTimerRef.current) {
+      clearTimeout(uploadDismissTimerRef.current);
+      uploadDismissTimerRef.current = null;
+    }
+    setShowUploadUI(false);
+    setUploadUIMessage("");
+  });
+
+  // --- Tool call handler (no external callback deps — keeps chain stable) ---
   const handleToolCall = useCallback(
     async (id: string, name: string, args: Record<string, unknown>) => {
       const client = clientRef.current;
@@ -155,12 +181,8 @@ export function useLiveSession(): UseLiveSessionReturn {
             addedAt: Date.now(),
           };
 
-          setWhiteboard((prev) => {
-            const next = [...prev, newItem];
-            return next;
-          });
+          setWhiteboard((prev) => [...prev, newItem]);
 
-          // Return total count so AI has passive awareness
           const currentCount = whiteboardRef.current.length + 1;
           client.sendToolResponse(id, name, {
             displayed: true,
@@ -190,8 +212,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "show_upload_ui": {
-          setShowUploadUI(true);
-          setUploadUIMessage((args.message as string) || "Upload a document");
+          showUploadButtonRef.current((args.message as string) || "Upload a document");
           client.sendToolResponse(id, name, { displayed: true });
           break;
         }
@@ -488,6 +509,17 @@ export function useLiveSession(): UseLiveSessionReturn {
     sessionDataRef.current = null;
     setAiState("idle");
     setMicLevel(0);
+    hideUploadButtonRef.current();
+
+    // Clean up Pinecone namespace (fire-and-forget)
+    const ns = namespaceRef.current;
+    if (ns) {
+      fetch("/api/session/cleanup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ namespace: ns }),
+      }).catch((err) => console.warn("[useLiveSession] Cleanup failed:", err));
+    }
   }, []);
 
   const sendText = useCallback((text: string) => {
@@ -504,16 +536,8 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, []);
 
   // --- UI dismissals ---
-  const dismissUploadUI = useCallback(() => setShowUploadUI(false), []);
+  const dismissUploadUI = useCallback(() => hideUploadButtonRef.current(), []);
   const dismissCameraUI = useCallback(() => setShowCameraUI(false), []);
-
-  const onDocumentUploaded = useCallback((summary: string) => {
-    setShowUploadUI(false);
-    clientRef.current?.sendText(
-      `[SYSTEM: New document has been processed and added to the knowledge base. ${summary}. ` +
-        `You can now use search_knowledge_base to find information from this document.]`
-    );
-  }, []);
 
   const onImageCaptured = useCallback((base64: string, mimeType: string) => {
     setShowCameraUI(false);
@@ -526,14 +550,20 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // --- Mid-session document upload ---
   const uploadDocument = useCallback(async (file: File) => {
+    // Hide the upload button immediately
+    hideUploadButtonRef.current();
+
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
-    setShowUploadUI(false);
 
+    // Tell the AI the upload has started — be VERY explicit it's not ready yet
     clientRef.current?.sendText(
-      `[SYSTEM: The student is uploading a document called "${file.name}". ` +
-        `Say something brief like "Let me take a look at that" or "One moment while I read through this." ` +
-        `Do NOT say you can't see files. The system is processing it.]`
+      `[SYSTEM: The student has started uploading a document called "${file.name}". ` +
+        `The document is currently being processed — this takes a while. It is NOT ready yet. ` +
+        `Do NOT say the document is ready, finished, or processed. Do NOT say you can read it yet. ` +
+        `Say something brief like "Great, I see your document! It'll take a moment to process — ` +
+        `we can keep chatting in the meantime." Then continue the conversation normally. ` +
+        `You will receive a separate INTERRUPT message when processing is actually complete.]`
     );
 
     try {
@@ -567,11 +597,13 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setDocumentUploadStatus("done");
 
+      // HIGH PRIORITY: Send completion message that will interrupt the AI
       clientRef.current?.sendText(
-        `[SYSTEM: Document "${result.title || result.fileName}" has been processed and indexed. ` +
-          `${result.chunkCount} sections are now searchable. ` +
-          `Use search_knowledge_base to find information from this document. ` +
-          `Let the student know their document is ready.]`
+        `[SYSTEM — HIGH PRIORITY INTERRUPT: Document "${result.title || result.fileName}" ` +
+          `has finished processing! ${result.chunkCount} sections are now searchable. ` +
+          `IMMEDIATELY acknowledge this to the student — interrupt whatever you were saying. ` +
+          `Say something natural and excited like "Oh, looks like I've finished reading through your document! ` +
+          `I'm ready to answer anything from it now." Then use search_knowledge_base when they ask questions about it.]`
       );
 
       setTimeout(() => setDocumentUploadStatus(null), 3000);
@@ -581,7 +613,9 @@ export function useLiveSession(): UseLiveSessionReturn {
       setDocumentUploadError(msg);
 
       clientRef.current?.sendText(
-        `[SYSTEM: Document upload failed: ${msg}. Let the student know and offer to try again.]`
+        `[SYSTEM: Document upload failed with error: ${msg}. ` +
+          `Let the student know gently and offer to try again. ` +
+          `If they want to retry, call show_upload_ui to give them the button again.]`
       );
     }
   }, []);
@@ -612,7 +646,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     clearWhiteboard,
     dismissUploadUI,
     dismissCameraUI,
-    onDocumentUploaded,
     onImageCaptured,
     uploadDocument,
     clearUploadStatus,

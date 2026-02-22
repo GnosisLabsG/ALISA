@@ -2,7 +2,7 @@
 
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   DocumentSelector,
@@ -52,8 +52,6 @@ const INITIAL_DOCUMENTS: DocumentItem[] = [
   },
 ];
 
-const SOURCE_NAMESPACE = "alisa-docs"; // Replace with your Pinecone namespace
-
 // Map file extensions to DocumentItem type
 function getFileType(name: string): DocumentItem["type"] {
   const ext = name.split(".").pop()?.toLowerCase();
@@ -65,6 +63,11 @@ function getFileType(name: string): DocumentItem["type"] {
 
 export default function LandingPage() {
   const router = useRouter();
+
+  // Generate a stable session ID upfront — used as the Pinecone namespace
+  // so pre-session uploads and in-session uploads all go to the same place
+  const sessionId = useMemo(() => crypto.randomUUID(), []);
+  const sessionNamespace = `session-${sessionId}`;
 
   // --- State ---
   const [documents, setDocuments] = useState<DocumentItem[]>(INITIAL_DOCUMENTS);
@@ -82,14 +85,10 @@ export default function LandingPage() {
       setUploadProgress("Uploading document...");
 
       try {
-        // We use a temporary ID for the Supabase storage path.
-        // Documents go into the shared namespace so they're available across sessions.
-        const uploadSessionId = `pre-${Date.now()}`;
-
         const formData = new FormData();
         formData.append("file", file);
-        formData.append("sessionId", uploadSessionId);
-        formData.append("namespace", SOURCE_NAMESPACE);
+        formData.append("sessionId", sessionId);
+        formData.append("namespace", sessionNamespace);
 
         // Optimistic progress updates
         const convertTimer = setTimeout(() => {
@@ -142,7 +141,7 @@ export default function LandingPage() {
         setUploadProgress("");
       }
     },
-    []
+    [sessionId, sessionNamespace]
   );
 
   // --- Start session ---
@@ -154,9 +153,9 @@ export default function LandingPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          sessionId: crypto.randomUUID(),
+          sessionId,
           documentIds: selectedDocs,
-          sourceNamespace: SOURCE_NAMESPACE,
+          sourceNamespace: sessionNamespace,
           voice,
         }),
       });
@@ -167,7 +166,7 @@ export default function LandingPage() {
 
       setPendingSession({
         ...data,
-        sourceNamespace: SOURCE_NAMESPACE,
+        sourceNamespace: sessionNamespace,
       });
 
       router.push(`/session/${data.sessionId}`);
@@ -175,7 +174,7 @@ export default function LandingPage() {
       console.error("Start session failed:", err);
       setButtonState("idle");
     }
-  }, [selectedDocs, voice, router]);
+  }, [selectedDocs, voice, router, sessionId, sessionNamespace]);
 
   return (
     <div className="flex min-h-screen flex-col items-center bg-white dark:bg-zinc-950">

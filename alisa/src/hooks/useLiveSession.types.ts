@@ -62,13 +62,10 @@ export interface LiveSessionActions {
   connectWithData: (data: SessionData) => Promise<void>;
   endSession: () => void;
   sendText: (text: string) => void;
-  /** Remove a single whiteboard item by id */
   removeWhiteboardItem: (id: string) => void;
-  /** Clear all whiteboard items */
   clearWhiteboard: () => void;
   dismissUploadUI: () => void;
   dismissCameraUI: () => void;
-  onDocumentUploaded: (summary: string) => void;
   onImageCaptured: (base64: string, mimeType: string) => void;
   uploadDocument: (file: File) => Promise<void>;
   clearUploadStatus: () => void;

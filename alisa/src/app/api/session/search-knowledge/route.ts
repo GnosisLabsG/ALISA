@@ -53,15 +53,38 @@ export async function POST(req: NextRequest) {
       candidateCount
     );
 
+    console.log(
+      `[search-knowledge] Pinecone returned ${candidates.length} candidates`
+    );
+
     if (candidates.length === 0) {
       console.log("[search-knowledge] No results found");
+      return NextResponse.json({ chunks: [] });
+    }
+
+    // Debug: log candidate text lengths to catch empty metadata
+    const textLengths = candidates.map((c) => ({
+      id: c.id,
+      textLen: c.text?.length ?? 0,
+      score: c.score,
+    }));
+    console.log("[search-knowledge] Candidate text lengths:", JSON.stringify(textLengths));
+
+    // Filter candidates with actual text content before reranking
+    const withText = candidates.filter((c) => c.text && c.text.trim().length > 0);
+    console.log(
+      `[search-knowledge] Candidates with text: ${withText.length}/${candidates.length}`
+    );
+
+    if (withText.length === 0) {
+      console.log("[search-knowledge] All candidates have empty text");
       return NextResponse.json({ chunks: [] });
     }
 
     // Step 3: Rerank
     const reranked = await rerankDocuments(
       query,
-      candidates.map((c) => ({
+      withText.map((c) => ({
         id: c.id,
         text: c.text,
         metadata: c.metadata,
@@ -70,7 +93,6 @@ export async function POST(req: NextRequest) {
     );
 
     // Step 4: Format chunks for Gemini
-    // Preserve <image-link>, $$LaTeX$$, and <table> markup
     const chunks = reranked.map((r, i) => {
       const headings = getHeadingsString(r.metadata?.headings);
 

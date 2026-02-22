@@ -81,15 +81,20 @@ export const SESSION_TOOLS: Tool[] = [
       {
         name: "show_upload_ui",
         description:
-          "Show the document upload interface to the student. Use when they mention " +
-          "wanting to share a document, PDF, textbook, or other learning material.",
+          "Show the document upload button to the student. There is NO upload button " +
+          "visible by default — this is the ONLY way for the student to upload files. " +
+          "Call this when the student mentions wanting to share, upload, or give you a " +
+          "document, PDF, textbook, notes, or other learning material. The button will " +
+          "appear with an animation near the conversation controls. After the student " +
+          "picks a file, the button disappears and the system handles processing " +
+          "automatically — you will receive a system message when it's done.",
         parameters: {
           type: "OBJECT",
           properties: {
             message: {
               type: "STRING",
               description:
-                "A friendly message to display alongside the upload button",
+                "A short, friendly message shown next to the upload button (e.g., 'Tap here to upload your file')",
             },
           },
           required: ["message"],
