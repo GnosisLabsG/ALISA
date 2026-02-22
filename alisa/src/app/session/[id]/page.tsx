@@ -20,12 +20,13 @@ export default function SessionPage() {
 
   const session = useLiveSession();
   const sessionDataRef = useRef<SessionData | null>(null);
-  const [initialized, setInitialized] = useState(false);
+  const initRef = useRef(false);
   const [manualWhiteboard, setManualWhiteboard] = useState(false);
 
   // --- Consume pending session data and connect ---
   useEffect(() => {
-    if (initialized) return;
+    if (initRef.current) return;
+    initRef.current = true;
 
     const data = consumePendingSession();
     if (!data || data.sessionId !== id) {
@@ -34,10 +35,8 @@ export default function SessionPage() {
     }
 
     sessionDataRef.current = data;
-    setInitialized(true);
     session.connectWithData(data);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, initialized, router]);
+  }, [id, router, session]);
 
   // --- Whiteboard visibility ---
   const whiteboardVisible = session.whiteboard !== null || manualWhiteboard;
@@ -73,7 +72,6 @@ export default function SessionPage() {
 
   // --- Upload trigger from controls ---
   const handleUploadFromControls = useCallback(() => {
-    // Tell Gemini the user wants to upload
     session.sendText("I want to upload a document.");
   }, [session]);
 

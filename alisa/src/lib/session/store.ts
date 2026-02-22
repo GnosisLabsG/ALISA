@@ -6,7 +6,7 @@
 
 export interface SessionData {
   sessionId: string;
-  ephemeralToken: string;
+  apiKey: string;
   model: string;
   systemInstruction: string;
   tools: unknown[];

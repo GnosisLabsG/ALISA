@@ -78,7 +78,6 @@ export function useLiveSession(): UseLiveSessionReturn {
             const data = await res.json();
 
             if (data.chunks?.length) {
-              // Format chunks so Gemini can reference them clearly
               const formatted = data.chunks
                 .map(
                   (c: { index: number; heading: string; content: string }) =>
@@ -103,7 +102,8 @@ export function useLiveSession(): UseLiveSessionReturn {
             }
           } catch {
             client.sendToolResponse(id, name, {
-              error: "Failed to search knowledge base. Try answering from what you already know.",
+              error:
+                "Failed to search knowledge base. Try answering from what you already know.",
             });
           }
           break;
@@ -204,7 +204,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const connectToGemini = useCallback(
     async (sessionData: {
       model: string;
-      ephemeralToken: string;
+      apiKey: string;
       systemInstruction: string;
       tools: unknown[];
       voice: string;
@@ -217,7 +217,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       // 2. Create Gemini client
       const client = new GeminiLiveClient({
         model: sessionData.model,
-        ephemeralToken: sessionData.ephemeralToken,
+        apiKey: sessionData.apiKey,
         systemInstruction: sessionData.systemInstruction,
         tools: sessionData.tools as Tool[],
         voice: sessionData.voice,

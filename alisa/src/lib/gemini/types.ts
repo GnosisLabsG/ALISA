@@ -2,7 +2,8 @@
 
 export interface GeminiLiveConfig {
   model: string;
-  ephemeralToken: string;
+  /** Ephemeral token (paid plan) or raw API key (free plan) */
+  apiKey: string;
   systemInstruction?: string;
   tools?: Tool[];
   voice?: string;

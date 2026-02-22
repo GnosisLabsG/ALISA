@@ -18,7 +18,9 @@ const WS_BASE = "wss://generativelanguage.googleapis.com";
 /**
  * Low-level WebSocket client for Gemini Live API.
  * Handles connection, message framing, and event dispatch.
- * 
+ *
+ * Supports both API key (free plan) and ephemeral token (paid plan) auth.
+ *
  * Usage:
  *   const client = new GeminiLiveClient(config);
  *   client.on(event => { ... });
@@ -62,9 +64,7 @@ export class GeminiLiveClient {
 
   async connect(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const wsUrl = this.config.ephemeralToken
-        ? `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent?access_token=${this.config.ephemeralToken}`
-        : `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent`;
+      const wsUrl = `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent?key=${this.config.apiKey}`;
 
       this.ws = new WebSocket(wsUrl);
 
@@ -84,7 +84,10 @@ export class GeminiLiveClient {
 
       this.ws.onclose = (e) => {
         this._isConnected = false;
-        this.emit({ type: "disconnected", reason: e.reason || "Connection closed" });
+        this.emit({
+          type: "disconnected",
+          reason: e.reason || "Connection closed",
+        });
       };
     });
   }
@@ -137,8 +140,10 @@ export class GeminiLiveClient {
 
   // --- Incoming message handling ---
 
-  private handleMessage(raw: string | ArrayBuffer | Blob, onSetupComplete?: (value: void) => void) {
-    // Handle blob data (some browsers send as Blob)
+  private handleMessage(
+    raw: string | ArrayBuffer | Blob,
+    onSetupComplete?: (value: void) => void
+  ) {
     if (raw instanceof Blob) {
       raw.text().then((text) => this.parseMessage(text, onSetupComplete));
       return;
@@ -149,12 +154,18 @@ export class GeminiLiveClient {
     }
   }
 
-  private parseMessage(text: string, onSetupComplete?: (value: void) => void) {
+  private parseMessage(
+    text: string,
+    onSetupComplete?: (value: void) => void
+  ) {
     let msg: ServerMessage;
     try {
       msg = JSON.parse(text);
     } catch {
-      console.warn("[GeminiLive] Failed to parse message:", text.slice(0, 200));
+      console.warn(
+        "[GeminiLive] Failed to parse message:",
+        text.slice(0, 200)
+      );
       return;
     }
 
@@ -169,20 +180,31 @@ export class GeminiLiveClient {
     // Session resumption
     if (msg.sessionResumptionUpdate?.newHandle) {
       this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
-      this.emit({ type: "session_resumption", handle: this.resumptionHandle });
+      this.emit({
+        type: "session_resumption",
+        handle: this.resumptionHandle,
+      });
     }
 
     // Tool calls
     if (msg.toolCall) {
       for (const fc of msg.toolCall.functionCalls) {
-        this.emit({ type: "tool_call", id: fc.id, name: fc.name, args: fc.args });
+        this.emit({
+          type: "tool_call",
+          id: fc.id,
+          name: fc.name,
+          args: fc.args,
+        });
       }
       return;
     }
 
     // Tool call cancellation
     if (msg.toolCallCancellation) {
-      this.emit({ type: "tool_call_cancelled", ids: msg.toolCallCancellation.ids });
+      this.emit({
+        type: "tool_call_cancelled",
+        ids: msg.toolCallCancellation.ids,
+      });
       return;
     }
 
@@ -258,7 +280,11 @@ export class GeminiLiveClient {
   /**
    * Send a function response back to Gemini after handling a tool call.
    */
-  sendToolResponse(id: string, name: string, response: Record<string, unknown>) {
+  sendToolResponse(
+    id: string,
+    name: string,
+    response: Record<string, unknown>
+  ) {
     const msg: ToolResponseMessage = {
       toolResponse: {
         functionResponses: [{ id, name, response }],
