@@ -36,14 +36,15 @@ export const SESSION_TOOLS: Tool[] = [
           properties: {
             content_type: {
               type: "STRING",
-              enum: ["latex", "image", "table", "code", "steps"],
+              enum: ["latex", "image", "table", "code", "steps", "text"],
               description: "The type of content to display on the whiteboard",
             },
             content: {
               type: "STRING",
               description:
                 "The content to render. LaTeX string for math, URL for images, " +
-                "HTML for tables, markdown for steps, or code string for code.",
+                "HTML for tables, markdown for steps, code string for code, " +
+                "or plain text/markdown for general written content like stories, summaries, essays, notes, etc.",
             },
             title: {
               type: "STRING",

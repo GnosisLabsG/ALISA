@@ -10,6 +10,7 @@ import { ImageRenderer } from "./ImageRenderer";
 import { TableRenderer } from "./TableRenderer";
 import { CodeRenderer } from "./CodeRenderer";
 import { StepsRenderer } from "./StepsRenderer";
+import { TextRenderer } from "./TextRenderer";
 import { cn } from "@/lib/utils";
 
 interface WhiteboardProps {
@@ -23,6 +24,7 @@ const typeLabels: Record<WhiteboardItem["contentType"], string> = {
   table: "Table",
   code: "Code",
   steps: "Steps",
+  text: "Text",
 };
 
 function WhiteboardItemRenderer({ item }: { item: WhiteboardItem }) {
@@ -37,6 +39,8 @@ function WhiteboardItemRenderer({ item }: { item: WhiteboardItem }) {
       return <CodeRenderer content={item.content} title={item.title} />;
     case "steps":
       return <StepsRenderer content={item.content} title={item.title} />;
+    case "text":
+      return <TextRenderer content={item.content} title={item.title} />;
     default:
       return <p className="text-sm text-zinc-500">{item.content}</p>;
   }

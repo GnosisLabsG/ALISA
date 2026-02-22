@@ -23,7 +23,7 @@ export type DocumentUploadStatus =
 
 export interface WhiteboardItem {
   id: string;
-  contentType: "latex" | "image" | "table" | "code" | "steps";
+  contentType: "latex" | "image" | "table" | "code" | "steps" | "text";
   content: string;
   title?: string;
   addedAt: number;
