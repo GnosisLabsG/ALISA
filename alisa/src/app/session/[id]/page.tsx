@@ -18,13 +18,12 @@ import {
   Loader2,
   CheckCircle2,
   AlertCircle,
-  FileText,
   Upload,
+  Trash2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { DocumentUploadStatus } from "@/hooks/useLiveSession.types";
 
-// Upload status display config
 const uploadStatusConfig: Record<
   NonNullable<DocumentUploadStatus>,
   { label: string; color: string }
@@ -62,7 +61,7 @@ export default function SessionPage() {
   }, [id, router, session]);
 
   // --- Whiteboard visibility ---
-  const hasContent = session.whiteboard !== null;
+  const hasContent = session.whiteboard.length > 0;
   const whiteboardVisible = hasContent || manualWhiteboard;
 
   useEffect(() => {
@@ -71,17 +70,21 @@ export default function SessionPage() {
 
   const handleToggleWhiteboard = useCallback(() => {
     if (hasContent) {
-      session.dismissWhiteboard();
       setManualWhiteboard(false);
       setMobileWBOpen(false);
     } else {
       setManualWhiteboard((v) => !v);
       setMobileWBOpen((v) => !v);
     }
-  }, [hasContent, session]);
+  }, [hasContent]);
 
   const handleCloseWhiteboard = useCallback(() => {
-    session.dismissWhiteboard();
+    setManualWhiteboard(false);
+    setMobileWBOpen(false);
+  }, []);
+
+  const handleClearWhiteboard = useCallback(() => {
+    session.clearWhiteboard();
     setManualWhiteboard(false);
     setMobileWBOpen(false);
   }, [session]);
@@ -96,7 +99,6 @@ export default function SessionPage() {
     router.push("/");
   }, [session, router]);
 
-  // --- Retry on error ---
   const handleRetry = useCallback(() => {
     const data = sessionDataRef.current;
     if (!data) {
@@ -106,12 +108,10 @@ export default function SessionPage() {
     session.connectWithData(data);
   }, [session, router]);
 
-  // --- Upload trigger from controls ---
   const handleUploadFromControls = useCallback(() => {
     session.sendText("I want to upload a document.");
   }, [session]);
 
-  // --- Handle file selection in upload overlay ---
   const handleFileSelected = useCallback(
     (file: File) => {
       session.uploadDocument(file);
@@ -119,11 +119,16 @@ export default function SessionPage() {
     [session]
   );
 
-  // Whether upload is actively processing
   const isUploadBusy =
     session.documentUploadStatus === "uploading" ||
     session.documentUploadStatus === "converting" ||
     session.documentUploadStatus === "indexing";
+
+  // Whiteboard title with item count
+  const whiteboardTitle =
+    session.whiteboard.length > 0
+      ? `Whiteboard (${session.whiteboard.length})`
+      : "Whiteboard";
 
   return (
     <div className="relative flex h-dvh flex-col overflow-hidden bg-white dark:bg-zinc-950">
@@ -153,7 +158,6 @@ export default function SessionPage() {
             micLevel={session.micLevel}
             compact={whiteboardVisible}
           />
-
           <SessionControls
             onEnd={handleEnd}
             onUpload={handleUploadFromControls}
@@ -171,24 +175,31 @@ export default function SessionPage() {
             )}
           >
             <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
-              <h2 className="text-sm font-medium">
-                {session.whiteboard?.title || "Whiteboard"}
-              </h2>
-              <button
-                onClick={handleCloseWhiteboard}
-                className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <h2 className="text-sm font-medium">{whiteboardTitle}</h2>
+              <div className="flex items-center gap-1">
+                {session.whiteboard.length > 0 && (
+                  <button
+                    onClick={handleClearWhiteboard}
+                    className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-500/10"
+                    title="Clear all"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+                <button
+                  onClick={handleCloseWhiteboard}
+                  className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
+                  title="Hide whiteboard"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
             <div className="flex-1 overflow-auto p-6">
-              {session.whiteboard ? (
-                <Whiteboard content={session.whiteboard} />
-              ) : (
-                <div className="flex h-full items-center justify-center text-sm text-zinc-400">
-                  ALISA will show content here when explaining visually
-                </div>
-              )}
+              <Whiteboard
+                items={session.whiteboard}
+                onRemoveItem={session.removeWhiteboardItem}
+              />
             </div>
           </div>
         )}
@@ -205,38 +216,43 @@ export default function SessionPage() {
               style={{ maxHeight: "70dvh" }}
             >
               <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
-                <h2 className="text-sm font-medium">
-                  {session.whiteboard?.title || "Whiteboard"}
-                </h2>
-                <button
-                  onClick={handleCloseWhiteboard}
-                  className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+                <h2 className="text-sm font-medium">{whiteboardTitle}</h2>
+                <div className="flex items-center gap-1">
+                  {session.whiteboard.length > 0 && (
+                    <button
+                      onClick={handleClearWhiteboard}
+                      className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-500/10"
+                      title="Clear all"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
+                  <button
+                    onClick={handleCloseWhiteboard}
+                    className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
               <div className="overflow-auto p-5" style={{ maxHeight: "calc(70dvh - 49px)" }}>
-                {session.whiteboard ? (
-                  <Whiteboard content={session.whiteboard} />
-                ) : (
-                  <p className="py-12 text-center text-sm text-zinc-400">
-                    ALISA will show content here when explaining visually
-                  </p>
-                )}
+                <Whiteboard
+                  items={session.whiteboard}
+                  onRemoveItem={session.removeWhiteboardItem}
+                />
               </div>
             </div>
           </div>
         )}
       </div>
 
-      {/* Upload UI overlay — triggered by AI */}
+      {/* Upload UI overlay */}
       {session.showUploadUI && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
           <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-zinc-900">
             <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
               {session.uploadUIMessage}
             </p>
-
             {isUploadBusy ? (
               <div className="flex items-center gap-2 py-2 text-sm text-blue-500">
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -269,7 +285,7 @@ export default function SessionPage() {
         </div>
       )}
 
-      {/* Camera UI overlay — triggered by AI */}
+      {/* Camera UI overlay */}
       {session.showCameraUI && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
           <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-zinc-900">
@@ -318,9 +334,7 @@ export default function SessionPage() {
   );
 }
 
-// -----------------------------------------------
-// Upload progress toast — sits below header
-// -----------------------------------------------
+// --- Upload progress toast ---
 
 function UploadProgressToast({
   status,
@@ -340,14 +354,12 @@ function UploadProgressToast({
         {isActive && <Loader2 className="h-4 w-4 animate-spin text-blue-500" />}
         {status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
         {status === "error" && <AlertCircle className="h-4 w-4 text-red-500" />}
-
         <div className="flex flex-col">
           <span className={cn("text-sm font-medium", cfg.color)}>{cfg.label}</span>
           {status === "error" && error && (
             <span className="text-xs text-red-400">{error}</span>
           )}
         </div>
-
         {!isActive && (
           <button
             onClick={onDismiss}

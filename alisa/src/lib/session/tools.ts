@@ -1,8 +1,4 @@
 // src/lib/session/tools.ts
-//
-// Tool declarations for the Gemini Live session.
-// These are sent during session setup so Gemini knows
-// what functions it can call.
 
 import type { Tool } from "@/lib/gemini/types";
 
@@ -31,10 +27,10 @@ export const SESSION_TOOLS: Tool[] = [
       {
         name: "show_whiteboard",
         description:
-          "Display visual content on the whiteboard. Use this whenever you need to show " +
-          "math equations, step-by-step solutions, images from documents, tables, " +
-          "diagrams, or code snippets. The whiteboard appears alongside the voice " +
-          "conversation so you can explain while showing.",
+          "Add visual content to the whiteboard. Each call APPENDS a new item — " +
+          "previous items remain visible. Use this whenever you need to show " +
+          "math equations, step-by-step solutions, images, tables, or code. " +
+          "The whiteboard scrolls so students can see the full history.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -51,18 +47,41 @@ export const SESSION_TOOLS: Tool[] = [
             },
             title: {
               type: "STRING",
-              description: "A short title for the whiteboard panel",
+              description: "A short title for this whiteboard item",
             },
           },
           required: ["content_type", "content"],
         },
       },
       {
+        name: "get_whiteboard_contents",
+        description:
+          "Retrieve all items currently displayed on the whiteboard. " +
+          "Use this when the student asks about what's on the whiteboard, " +
+          "wants a summary of everything shown, or references previous visual content. " +
+          "Returns a text representation of all whiteboard items.",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
+        },
+      },
+      {
+        name: "clear_whiteboard",
+        description:
+          "Remove all items from the whiteboard. Use when the student asks to " +
+          "clear the board, start fresh, or reset the visual content.",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
+        },
+      },
+      {
         name: "show_upload_ui",
         description:
           "Show the document upload interface to the student. Use when they mention " +
-          "wanting to share a document, PDF, textbook, or other learning material " +
-          "during the conversation.",
+          "wanting to share a document, PDF, textbook, or other learning material.",
         parameters: {
           type: "OBJECT",
           properties: {

@@ -1,13 +1,4 @@
 // src/hooks/useLiveSession.ts
-//
-// Main hook that orchestrates the entire live session:
-// - Gemini WebSocket connection (via GeminiLiveClient)
-// - Audio capture + playback (via AudioEngine)
-// - Volume monitoring (via VolumeMonitor)
-// - Tool call handling (search_knowledge_base, show_whiteboard, etc.)
-// - Mid-session document upload
-// - Session state management
-// - Auto-reconnect on 1008/1011 errors
 
 "use client";
 
@@ -20,7 +11,7 @@ import type {
   SessionConfig,
   LiveSessionState,
   UseLiveSessionReturn,
-  WhiteboardContent,
+  WhiteboardItem,
   DocumentUploadStatus,
 } from "./useLiveSession.types";
 import {
@@ -29,13 +20,32 @@ import {
   RECONNECT_CODES,
 } from "@/lib/constants";
 
+// --- Whiteboard serializer for get_whiteboard_contents ---
+
+function serializeWhiteboard(items: WhiteboardItem[]): string {
+  if (items.length === 0) return "The whiteboard is empty.";
+
+  return items
+    .map((item, i) => {
+      const label = `Item ${i + 1} (${item.contentType})`;
+      const title = item.title ? ` — "${item.title}"` : "";
+      // For images, just include the URL; for everything else, include full content
+      const body =
+        item.contentType === "image"
+          ? `[Image: ${item.content}]`
+          : item.content;
+      return `${label}${title}:\n${body}`;
+    })
+    .join("\n\n---\n\n");
+}
+
 export function useLiveSession(): UseLiveSessionReturn {
   // --- State ---
   const [status, setStatus] = useState<LiveSessionState["status"]>("idle");
   const [aiState, setAiState] = useState<LiveSessionState["aiState"]>("idle");
   const [micLevel, setMicLevel] = useState(0);
   const [transcript, setTranscript] = useState<string[]>([]);
-  const [whiteboard, setWhiteboard] = useState<WhiteboardContent | null>(null);
+  const [whiteboard, setWhiteboard] = useState<WhiteboardItem[]>([]);
   const [showUploadUI, setShowUploadUI] = useState(false);
   const [uploadUIMessage, setUploadUIMessage] = useState("");
   const [showCameraUI, setShowCameraUI] = useState(false);
@@ -43,9 +53,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const [error, setError] = useState<string | null>(null);
   const [documentUploadStatus, setDocumentUploadStatus] =
     useState<DocumentUploadStatus>(null);
-  const [documentUploadError, setDocumentUploadError] = useState<string | null>(
-    null
-  );
+  const [documentUploadError, setDocumentUploadError] = useState<string | null>(null);
 
   // --- Refs ---
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -54,6 +62,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const sessionIdRef = useRef<string>("");
   const namespaceRef = useRef<string>("");
   const statusRef = useRef<LiveSessionState["status"]>("idle");
+  const whiteboardRef = useRef<WhiteboardItem[]>([]);
 
   // Reconnection state
   const reconnectAttemptRef = useRef(0);
@@ -66,10 +75,14 @@ export function useLiveSession(): UseLiveSessionReturn {
     voice: string;
   } | null>(null);
 
-  // Keep statusRef in sync
+  // Keep refs in sync
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  useEffect(() => {
+    whiteboardRef.current = whiteboard;
+  }, [whiteboard]);
 
   // --- Cleanup on unmount ---
   useEffect(() => {
@@ -122,33 +135,63 @@ export function useLiveSession(): UseLiveSessionReturn {
               client.sendToolResponse(id, name, {
                 results: "",
                 count: 0,
-                note: "No relevant information found in the knowledge base. Let the student know and offer to help another way.",
+                note: "No relevant information found in the knowledge base.",
               });
             }
           } catch {
             client.sendToolResponse(id, name, {
-              error:
-                "Failed to search knowledge base. Try answering from what you already know.",
+              error: "Failed to search knowledge base.",
             });
           }
           break;
         }
 
         case "show_whiteboard": {
-          setWhiteboard({
-            contentType: args.content_type as WhiteboardContent["contentType"],
+          const newItem: WhiteboardItem = {
+            id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            contentType: args.content_type as WhiteboardItem["contentType"],
             content: args.content as string,
             title: args.title as string | undefined,
+            addedAt: Date.now(),
+          };
+
+          setWhiteboard((prev) => {
+            const next = [...prev, newItem];
+            return next;
           });
-          client.sendToolResponse(id, name, { displayed: true });
+
+          // Return total count so AI has passive awareness
+          const currentCount = whiteboardRef.current.length + 1;
+          client.sendToolResponse(id, name, {
+            displayed: true,
+            itemId: newItem.id,
+            totalItems: currentCount,
+          });
+          break;
+        }
+
+        case "get_whiteboard_contents": {
+          const serialized = serializeWhiteboard(whiteboardRef.current);
+          client.sendToolResponse(id, name, {
+            totalItems: whiteboardRef.current.length,
+            contents: serialized,
+          });
+          break;
+        }
+
+        case "clear_whiteboard": {
+          const count = whiteboardRef.current.length;
+          setWhiteboard([]);
+          client.sendToolResponse(id, name, {
+            cleared: true,
+            itemsRemoved: count,
+          });
           break;
         }
 
         case "show_upload_ui": {
           setShowUploadUI(true);
-          setUploadUIMessage(
-            (args.message as string) || "Upload a document"
-          );
+          setUploadUIMessage((args.message as string) || "Upload a document");
           client.sendToolResponse(id, name, { displayed: true });
           break;
         }
@@ -183,14 +226,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     const attempt = reconnectAttemptRef.current;
 
     if (attempt >= MAX_RECONNECT_ATTEMPTS) {
-      console.error(
-        `[useLiveSession] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached`
-      );
       isReconnectingRef.current = false;
       setStatus("error");
-      setError(
-        "Connection lost after multiple retries. Please click Try Again."
-      );
+      setError("Connection lost after multiple retries. Please click Try Again.");
       return;
     }
 
@@ -199,23 +237,18 @@ export function useLiveSession(): UseLiveSessionReturn {
     const delay = RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt);
 
     console.log(
-      `[useLiveSession] Auto-reconnect attempt ${attempt + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms` +
-        (handle ? ` (with resumption handle)` : ` (fresh)`)
+      `[useLiveSession] Auto-reconnect attempt ${attempt + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms`
     );
 
     setStatus("reconnecting");
     setError(null);
 
     await new Promise((r) => setTimeout(r, delay));
-
-    // Check if session was ended during the delay
     if (statusRef.current === "ended" || !isReconnectingRef.current) return;
 
     try {
-      // Disconnect old client cleanly
       clientRef.current?.disconnect();
 
-      // Create a fresh client with the same config
       const newClient = new GeminiLiveClient({
         model: data.model,
         apiKey: data.apiKey,
@@ -225,15 +258,11 @@ export function useLiveSession(): UseLiveSessionReturn {
         temperature: 0.7,
       });
 
-      // Re-subscribe to events (handleEventRef keeps the latest handler)
       newClient.on(handleEventRef.current);
       clientRef.current = newClient;
 
-      // Connect with resumption handle if available
       await newClient.connect(handle || undefined);
 
-      // If resuming, the server has context — send a lighter prime.
-      // If no handle, we lost context — do a full prime.
       if (handle) {
         newClient.sendText(
           "[SYSTEM: Connection was briefly interrupted. Continue the conversation naturally where you left off.]"
@@ -244,10 +273,8 @@ export function useLiveSession(): UseLiveSessionReturn {
         );
       }
 
-      // Wait for turn_complete to confirm model is ready
       await waitForTurnComplete(newClient, 15000);
 
-      // Restart mic — stop old capture first so we don't double-stream
       if (audioRef.current) {
         audioRef.current.stopMic();
         audioRef.current.flush();
@@ -256,29 +283,18 @@ export function useLiveSession(): UseLiveSessionReturn {
           newClient.sendAudio(base64);
         });
 
-        // Restart volume monitor
         if (audioRef.current.context && audioRef.current.micSourceNode) {
           volumeRef.current?.stop();
           const vol = new VolumeMonitor();
-          vol.start(
-            audioRef.current.context,
-            audioRef.current.micSourceNode,
-            setMicLevel
-          );
+          vol.start(audioRef.current.context, audioRef.current.micSourceNode, setMicLevel);
           volumeRef.current = vol;
         }
       }
 
-      // Success — reset reconnect counter
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
-      console.log("[useLiveSession] Reconnection successful");
     } catch (err) {
-      console.error(
-        `[useLiveSession] Reconnect attempt ${attempt + 1} failed:`,
-        err
-      );
-      // Will retry via the disconnected event handler firing again
+      console.error(`[useLiveSession] Reconnect attempt ${attempt + 1} failed:`, err);
     }
   }, [handleToolCall]);
 
@@ -293,25 +309,15 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         case "disconnected": {
           const code = event.code;
-          const isRetryable =
-            code !== undefined && RECONNECT_CODES.includes(code);
+          const isRetryable = code !== undefined && RECONNECT_CODES.includes(code);
           const wasEnded = statusRef.current === "ended";
           const alreadyReconnecting = isReconnectingRef.current;
 
-          console.log(
-            `[useLiveSession] Disconnected: code=${code}, reason="${event.reason}", retryable=${isRetryable}`
-          );
-
-          if (wasEnded) {
-            // User intentionally ended — do nothing
-            break;
-          }
+          if (wasEnded) break;
 
           if (isRetryable && !alreadyReconnecting) {
-            // Auto-reconnect on 1008/1011
             attemptReconnect();
           } else if (!alreadyReconnecting) {
-            // Non-retryable error
             setStatus("error");
             setError(event.reason || "Disconnected");
           }
@@ -356,7 +362,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     [handleToolCall, attemptReconnect]
   );
 
-  // Stable ref so reconnect always uses the latest handler
   const handleEventRef = useRef(handleEvent);
   useEffect(() => {
     handleEventRef.current = handleEvent;
@@ -371,17 +376,14 @@ export function useLiveSession(): UseLiveSessionReturn {
       tools: unknown[];
       voice: string;
     }) => {
-      // Store session data for reconnects
       sessionDataRef.current = sessionData;
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
 
-      // 1. Initialize audio engine
       const audio = new AudioEngine();
       await audio.init();
       audioRef.current = audio;
 
-      // 2. Create Gemini client
       const client = new GeminiLiveClient({
         model: sessionData.model,
         apiKey: sessionData.apiKey,
@@ -391,29 +393,21 @@ export function useLiveSession(): UseLiveSessionReturn {
         temperature: 0.7,
       });
 
-      // 3. Subscribe to events
       client.on(handleEvent);
       clientRef.current = client;
 
-      // 4. Connect WebSocket
       setStatus("connecting");
       await client.connect();
 
-      // 5. Prime the model and wait for it to fully initialize.
-      //    Instead of a blind timeout, we wait for the model's first
-      //    turn_complete which confirms tools are registered and
-      //    audio generation works.
       client.sendText(
         "[SYSTEM: Session started. Greet the student briefly and let them know you're ready to help.]"
       );
       await waitForTurnComplete(client, 15000);
 
-      // 6. Start mic capture
       await audio.startMic((base64) => {
         client.sendAudio(base64);
       });
 
-      // 7. Start volume monitor
       if (audio.context && audio.micSourceNode) {
         const vol = new VolumeMonitor();
         vol.start(audio.context, audio.micSourceNode, setMicLevel);
@@ -423,7 +417,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     [handleEvent]
   );
 
-  // --- Start session (full flow — calls API first) ---
+  // --- Start session (full flow) ---
   const startSession = useCallback(
     async (config: SessionConfig) => {
       try {
@@ -456,13 +450,12 @@ export function useLiveSession(): UseLiveSessionReturn {
         const msg = err instanceof Error ? err.message : "Failed to start";
         setError(msg);
         setStatus("error");
-        console.error("[useLiveSession] Start error:", err);
       }
     },
     [connectToGemini]
   );
 
-  // --- Connect with pre-fetched data (skips API call) ---
+  // --- Connect with pre-fetched data ---
   const connectWithData = useCallback(
     async (data: SessionData) => {
       try {
@@ -477,7 +470,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         const msg = err instanceof Error ? err.message : "Failed to connect";
         setError(msg);
         setStatus("error");
-        console.error("[useLiveSession] Connect error:", err);
       }
     },
     [connectToGemini]
@@ -498,17 +490,23 @@ export function useLiveSession(): UseLiveSessionReturn {
     setMicLevel(0);
   }, []);
 
-  // --- Send text message ---
   const sendText = useCallback((text: string) => {
     clientRef.current?.sendText(text);
   }, []);
 
+  // --- Whiteboard actions ---
+  const removeWhiteboardItem = useCallback((itemId: string) => {
+    setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
+  }, []);
+
+  const clearWhiteboard = useCallback(() => {
+    setWhiteboard([]);
+  }, []);
+
   // --- UI dismissals ---
-  const dismissWhiteboard = useCallback(() => setWhiteboard(null), []);
   const dismissUploadUI = useCallback(() => setShowUploadUI(false), []);
   const dismissCameraUI = useCallback(() => setShowCameraUI(false), []);
 
-  // --- Notify Gemini about uploaded document ---
   const onDocumentUploaded = useCallback((summary: string) => {
     setShowUploadUI(false);
     clientRef.current?.sendText(
@@ -517,7 +515,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     );
   }, []);
 
-  // --- Send captured image to Gemini ---
   const onImageCaptured = useCallback((base64: string, mimeType: string) => {
     setShowCameraUI(false);
     clientRef.current?.sendImage(
@@ -527,13 +524,12 @@ export function useLiveSession(): UseLiveSessionReturn {
     );
   }, []);
 
-  // --- Mid-session document upload (full pipeline) ---
+  // --- Mid-session document upload ---
   const uploadDocument = useCallback(async (file: File) => {
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
     setShowUploadUI(false);
 
-    // Tell Gemini the student is uploading so it can say filler
     clientRef.current?.sendText(
       `[SYSTEM: The student is uploading a document called "${file.name}". ` +
         `Say something brief like "Let me take a look at that" or "One moment while I read through this." ` +
@@ -541,13 +537,11 @@ export function useLiveSession(): UseLiveSessionReturn {
     );
 
     try {
-      // Build FormData
       const formData = new FormData();
       formData.append("file", file);
       formData.append("sessionId", sessionIdRef.current);
       formData.append("namespace", namespaceRef.current);
 
-      // Optimistic status updates based on timing
       const conversionTimer = setTimeout(() => {
         setDocumentUploadStatus("converting");
       }, 1500);
@@ -573,7 +567,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setDocumentUploadStatus("done");
 
-      // Notify Gemini that the document is ready
       clientRef.current?.sendText(
         `[SYSTEM: Document "${result.title || result.fileName}" has been processed and indexed. ` +
           `${result.chunkCount} sections are now searchable. ` +
@@ -581,24 +574,18 @@ export function useLiveSession(): UseLiveSessionReturn {
           `Let the student know their document is ready.]`
       );
 
-      // Auto-clear "done" status after a few seconds
-      setTimeout(() => {
-        setDocumentUploadStatus(null);
-      }, 3000);
+      setTimeout(() => setDocumentUploadStatus(null), 3000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Upload failed";
-      console.error("[useLiveSession] Upload error:", err);
       setDocumentUploadStatus("error");
       setDocumentUploadError(msg);
 
-      // Tell Gemini the upload failed
       clientRef.current?.sendText(
         `[SYSTEM: Document upload failed: ${msg}. Let the student know and offer to try again.]`
       );
     }
   }, []);
 
-  // --- Clear upload status ---
   const clearUploadStatus = useCallback(() => {
     setDocumentUploadStatus(null);
     setDocumentUploadError(null);
@@ -621,7 +608,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     connectWithData,
     endSession,
     sendText,
-    dismissWhiteboard,
+    removeWhiteboardItem,
+    clearWhiteboard,
     dismissUploadUI,
     dismissCameraUI,
     onDocumentUploaded,
@@ -633,11 +621,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
 // --- Helpers ---
 
-/**
- * Wait for the model to emit a turn_complete event.
- * This confirms that tool registration is done and audio generation works.
- * Falls back to a timeout if the event doesn't arrive.
- */
 function waitForTurnComplete(
   client: GeminiLiveClient,
   timeoutMs = 15000
@@ -649,9 +632,6 @@ function waitForTurnComplete(
       if (!settled) {
         settled = true;
         unsub();
-        console.warn(
-          "[useLiveSession] turn_complete timeout — proceeding anyway"
-        );
         resolve();
       }
     }, timeoutMs);

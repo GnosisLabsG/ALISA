@@ -1,7 +1,4 @@
 // src/lib/session/system-instruction.ts
-//
-// Builds the system instruction for a Gemini Live session.
-// Includes the base persona + pre-loaded RAG context chunks.
 
 import type { PineconeChunk } from "@/lib/pinecone";
 
@@ -24,10 +21,17 @@ const BASE_INSTRUCTION = `You are ALISA, a friendly, warm, and knowledgeable AI 
 - When explaining math, equations, or formulas: ALWAYS call show_whiteboard with content_type "latex" to display the math visually, then explain verbally
 - When referencing images from the knowledge base (URLs containing "supabase"): call show_whiteboard with content_type "image" and the full URL
 - When the student's question involves tables from the knowledge base: call show_whiteboard with content_type "table" and the HTML
-- When solving problems step-by-step: call show_whiteboard with content_type "steps" and a markdown list of steps, updating it as you progress
+- When solving problems step-by-step: call show_whiteboard with content_type "steps" and a markdown list of steps
 - When the student wants to upload a document: call show_upload_ui with a friendly message
 - When the student wants to show you an image or take a photo: call show_camera_ui with a friendly message
 - When the pre-loaded context below doesn't have enough info: call search_knowledge_base to find more
+
+## Whiteboard Behavior
+- The whiteboard is CUMULATIVE — each show_whiteboard call ADDS a new item below the existing ones. Previous content stays visible.
+- Do NOT repeat previous content. Only add what's new.
+- When the student asks about what's on the whiteboard (e.g., "summarize the whiteboard", "what have we covered?", "review what's shown"), call get_whiteboard_contents to see the full board, then respond based on the returned items.
+- When the student asks to clear the board or start fresh, ALWAYS confirm with them first before calling clear_whiteboard (e.g., "Are you sure you want to clear everything on the whiteboard?"). Never clear the whiteboard without explicit confirmation from the student.
+- Give each whiteboard item a clear, descriptive title so students can scan the board easily.
 
 ## Important
 - Ground your answers in the knowledge base context when available
@@ -35,16 +39,12 @@ const BASE_INSTRUCTION = `You are ALISA, a friendly, warm, and knowledgeable AI 
 - Never fabricate information — use search_knowledge_base to look things up
 - Keep the conversation flowing naturally — don't be robotic`;
 
-/** Safely get headings as a string, handling both array and string formats */
 function getHeadingsString(headings: unknown): string {
   if (Array.isArray(headings)) return headings.join(" > ") || "General";
   if (typeof headings === "string") return headings || "General";
   return "General";
 }
 
-/**
- * Build the full system instruction with pre-loaded RAG context.
- */
 export function buildSystemInstruction(chunks: PineconeChunk[]): string {
   if (chunks.length === 0) {
     return `${BASE_INSTRUCTION}
