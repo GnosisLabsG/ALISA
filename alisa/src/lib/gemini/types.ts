@@ -1,0 +1,129 @@
+// src/lib/gemini/types.ts
+
+export interface GeminiLiveConfig {
+  model: string;
+  ephemeralToken: string;
+  systemInstruction?: string;
+  tools?: Tool[];
+  voice?: string;
+  temperature?: number;
+}
+
+// --- Tool Types ---
+
+export interface FunctionDeclaration {
+  name: string;
+  description: string;
+  parameters?: {
+    type: string;
+    properties: Record<string, {
+      type: string;
+      description?: string;
+      enum?: string[];
+    }>;
+    required?: string[];
+  };
+}
+
+export interface Tool {
+  functionDeclarations?: FunctionDeclaration[];
+  googleSearch?: Record<string, never>;
+}
+
+// --- Client → Server Messages ---
+
+export interface SetupMessage {
+  setup: {
+    model: string;
+    generationConfig: {
+      responseModalities: string[];
+      speechConfig?: {
+        voiceConfig?: {
+          prebuiltVoiceConfig?: { voiceName: string };
+        };
+      };
+      temperature?: number;
+    };
+    systemInstruction?: { parts: { text: string }[] };
+    tools?: Tool[];
+    sessionResumption?: Record<string, never>;
+  };
+}
+
+export interface ClientContentMessage {
+  clientContent: {
+    turns: {
+      role: string;
+      parts: (
+        | { text: string }
+        | { inlineData: { mimeType: string; data: string } }
+      )[];
+    }[];
+    turnComplete: boolean;
+  };
+}
+
+export interface RealtimeInputMessage {
+  realtimeInput: {
+    mediaChunks: {
+      mimeType: string;
+      data: string; // base64
+    }[];
+  };
+}
+
+export interface ToolResponseMessage {
+  toolResponse: {
+    functionResponses: {
+      id: string;
+      name: string;
+      response: Record<string, unknown>;
+    }[];
+  };
+}
+
+// --- Server → Client Messages ---
+
+export interface ServerContent {
+  modelTurn?: {
+    parts: {
+      text?: string;
+      inlineData?: { mimeType: string; data: string };
+      functionCall?: { id: string; name: string; args: Record<string, unknown> };
+    }[];
+  };
+  turnComplete?: boolean;
+  interrupted?: boolean;
+}
+
+export interface ToolCallMessage {
+  toolCall: {
+    functionCalls: {
+      id: string;
+      name: string;
+      args: Record<string, unknown>;
+    }[];
+  };
+}
+
+export interface ServerMessage {
+  setupComplete?: Record<string, unknown>;
+  serverContent?: ServerContent;
+  toolCall?: ToolCallMessage["toolCall"];
+  toolCallCancellation?: { ids: string[] };
+  sessionResumptionUpdate?: { newHandle: string };
+}
+
+// --- Event Types ---
+
+export type GeminiLiveEvent =
+  | { type: "connected" }
+  | { type: "disconnected"; reason?: string }
+  | { type: "audio"; data: ArrayBuffer }
+  | { type: "text"; text: string }
+  | { type: "interrupted" }
+  | { type: "turn_complete" }
+  | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
+  | { type: "tool_call_cancelled"; ids: string[] }
+  | { type: "error"; error: Error }
+  | { type: "session_resumption"; handle: string };

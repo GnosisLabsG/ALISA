@@ -1,0 +1,6 @@
+// src/components/session/index.ts
+
+export { VoiceOrb } from "./VoiceOrb";
+export { SessionControls } from "./SessionControls";
+export { SessionHeader } from "./SessionHeader";
+export { SessionOverlay } from "./SessionOverlay";
