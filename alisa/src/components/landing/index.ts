@@ -1,9 +1,5 @@
-// src/components/landing/index.ts
-
 export { DocumentCard, type DocumentItem } from "./DocumentCard";
-export { DocumentSelector } from "./DocumentSelector";
-export { UploadButton } from "./UploadButton";
-export { UploadDialog } from "./UploadDialog";
+export { DocumentSlider } from "./DocumentSlider";
 export { StartButton, type StartButtonState } from "./StartButton";
-export { VoiceSelector, type VoiceOption } from "./VoiceSelector";
+export { VantaFog } from "./VantaFog";
 export { MicBlockedDialog } from "./MicBlockedDialog";

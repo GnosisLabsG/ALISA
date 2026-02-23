@@ -1,10 +1,6 @@
-// src/components/landing/DocumentCard.tsx
-
 "use client";
 
-import { Card } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { FileText, BookOpen, FlaskConical, Calculator } from "lucide-react";
+import { FileText, BookOpen, FlaskConical, Calculator, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export interface DocumentItem {
@@ -23,12 +19,32 @@ const categoryIcons: Record<string, React.ElementType> = {
   default: FileText,
 };
 
-const typeColors: Record<string, string> = {
-  pdf: "bg-red-500/10 text-red-600 border-red-500/20",
-  docx: "bg-blue-500/10 text-blue-600 border-blue-500/20",
-  txt: "bg-zinc-500/10 text-zinc-600 border-zinc-500/20",
-  md: "bg-purple-500/10 text-purple-600 border-purple-500/20",
+// Each category gets a unique fog palette
+const categoryFog: Record<string, { g1: string; g2: string; g3: string }> = {
+  math: {
+    g1: "rgba(196,181,253,0.7)",
+    g2: "rgba(167,139,250,0.5)",
+    g3: "rgba(221,214,254,0.6)",
+  },
+  science: {
+    g1: "rgba(134,239,172,0.6)",
+    g2: "rgba(74,222,128,0.4)",
+    g3: "rgba(187,247,208,0.5)",
+  },
+  textbook: {
+    g1: "rgba(253,186,116,0.6)",
+    g2: "rgba(251,146,60,0.4)",
+    g3: "rgba(254,215,170,0.5)",
+  },
+  default: {
+    g1: "rgba(253,164,175,0.6)",
+    g2: "rgba(244,114,182,0.4)",
+    g3: "rgba(252,205,213,0.5)",
+  },
 };
+
+const CARD_HEIGHT = "h-48";
+const CARD_WIDTH = "w-44";
 
 interface DocumentCardProps {
   document: DocumentItem;
@@ -38,68 +54,86 @@ interface DocumentCardProps {
 
 export function DocumentCard({ document, selected, onToggle }: DocumentCardProps) {
   const Icon = categoryIcons[document.category] || categoryIcons.default;
+  const fog = categoryFog[document.category] || categoryFog.default;
 
   return (
-    <Card
-      role="button"
-      tabIndex={0}
+    <button
       onClick={() => onToggle(document.id)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onToggle(document.id);
-        }
-      }}
       className={cn(
-        "relative cursor-pointer p-4 transition-all duration-200",
-        "hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-600",
-        selected && "ring-2 ring-blue-500 border-blue-500 bg-blue-500/5"
+        "group relative flex flex-col gap-3 rounded-2xl p-4 text-left",
+        CARD_HEIGHT, CARD_WIDTH,
+        "overflow-hidden border transition-all duration-300",
+        "hover:scale-[1.03] hover:shadow-xl active:scale-[0.98]",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400/50",
+        selected
+          ? "border-white/80 shadow-lg ring-2 ring-white/60"
+          : "border-white/30 shadow-md hover:border-white/50"
       )}
     >
-      {/* Selection indicator */}
+      {/* Fog layer 1 */}
+      <div
+        className="absolute inset-0"
+        style={{
+          background: `
+            radial-gradient(circle at 25% 35%, ${fog.g1}, transparent 65%),
+            radial-gradient(circle at 75% 65%, ${fog.g2}, transparent 60%),
+            radial-gradient(circle at 50% 50%, ${fog.g3}, transparent 70%)
+          `,
+          animation: "fogDrift 8s ease-in-out infinite alternate",
+        }}
+      />
+      {/* Fog layer 2 */}
+      <div
+        className="absolute inset-0 opacity-70"
+        style={{
+          background: `
+            radial-gradient(circle at 65% 25%, ${fog.g1}, transparent 55%),
+            radial-gradient(circle at 35% 75%, ${fog.g2}, transparent 55%)
+          `,
+          animation: "fogDrift 6s ease-in-out infinite alternate-reverse",
+        }}
+      />
+      {/* Frost */}
+      <div className="absolute inset-0 bg-white/15 backdrop-blur-[2px]" />
+
+      {/* Check */}
       <div
         className={cn(
-          "absolute top-3 right-3 h-5 w-5 rounded-full border-2 transition-all",
-          selected
-            ? "border-blue-500 bg-blue-500"
-            : "border-zinc-300 dark:border-zinc-600"
+          "absolute top-3 right-3 z-10 flex h-5 w-5 items-center justify-center rounded-full transition-all",
+          selected ? "bg-white/90 shadow-sm" : "border border-white/40 bg-white/10"
         )}
       >
-        {selected && (
-          <svg
-            viewBox="0 0 16 16"
-            fill="white"
-            className="h-full w-full p-0.5"
-          >
-            <path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z" />
-          </svg>
-        )}
+        {selected && <Check className="h-3 w-3 text-violet-600" strokeWidth={3} />}
       </div>
 
-      <div className="flex items-start gap-3 pr-6">
-        <div className="mt-0.5 rounded-lg bg-zinc-100 p-2 dark:bg-zinc-800">
-          <Icon className="h-5 w-5 text-zinc-600 dark:text-zinc-400" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <h3 className="truncate font-medium text-sm">{document.name}</h3>
-          <p className="mt-0.5 text-xs text-zinc-500 line-clamp-2">
-            {document.description}
-          </p>
-          <div className="mt-2 flex items-center gap-2">
-            <Badge
-              variant="outline"
-              className={cn("text-[10px] uppercase", typeColors[document.type])}
-            >
-              {document.type}
-            </Badge>
-            {document.chunkCount && (
-              <span className="text-[10px] text-zinc-400">
-                {document.chunkCount} chunks
-              </span>
-            )}
-          </div>
+      {/* Icon */}
+      <div className="relative z-10">
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/25 backdrop-blur-sm">
+          <Icon className="h-4 w-4 text-white/90" />
         </div>
       </div>
-    </Card>
+
+      {/* Text */}
+      <div className="relative z-10 flex flex-1 flex-col gap-1">
+        <p className="text-sm font-semibold leading-tight text-white/95 line-clamp-2">
+          {document.name}
+        </p>
+        <p className="text-[11px] leading-snug text-white/60 line-clamp-2">
+          {document.description}
+        </p>
+      </div>
+
+      {/* Badge */}
+      <div className="relative z-10 flex items-center gap-2">
+        <span className="rounded-md bg-white/30 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-white/90 backdrop-blur-sm">
+          {document.type}
+        </span>
+        {document.chunkCount && (
+          <span className="text-[10px] text-white/50">
+            {document.chunkCount} sections
+          </span>
+        )}
+      </div>
+    </button>
   );
 }

@@ -1,18 +1,15 @@
-// src/app/page.tsx
-
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  DocumentSelector,
+  DocumentSlider,
   StartButton,
-  UploadDialog,
-  VoiceSelector,
+  VantaFog,
+  MicBlockedDialog,
   type DocumentItem,
   type StartButtonState,
 } from "@/components/landing";
-import { MicBlockedDialog } from "@/components/landing/MicBlockedDialog";
 import { setPendingSession } from "@/lib/session/store";
 
 // -----------------------------------------------
@@ -22,7 +19,7 @@ const INITIAL_DOCUMENTS: DocumentItem[] = [
   {
     id: "doc-1",
     name: "Calculus Fundamentals",
-    description: "Limits, derivatives, and integrals for beginners",
+    description: "Limits, derivatives, and integrals",
     type: "pdf",
     category: "math",
     chunkCount: 42,
@@ -30,7 +27,7 @@ const INITIAL_DOCUMENTS: DocumentItem[] = [
   {
     id: "doc-2",
     name: "Biology 101",
-    description: "Cell structure, genetics, and evolution basics",
+    description: "Cell structure, genetics, evolution",
     type: "pdf",
     category: "science",
     chunkCount: 38,
@@ -38,15 +35,15 @@ const INITIAL_DOCUMENTS: DocumentItem[] = [
   {
     id: "doc-3",
     name: "World History Notes",
-    description: "Key events from ancient civilizations to modern era",
+    description: "Ancient civilizations to modern era",
     type: "docx",
     category: "textbook",
     chunkCount: 55,
   },
   {
     id: "doc-4",
-    name: "Python Programming Guide",
-    description: "Data types, functions, OOP, and common patterns",
+    name: "Python Programming",
+    description: "Data types, functions, OOP",
     type: "md",
     category: "default",
     chunkCount: 30,
@@ -61,80 +58,77 @@ function getFileType(name: string): DocumentItem["type"] {
   return "txt";
 }
 
-/**
- * Check if a microphone is available and accessible.
- * Returns { ok: true } or { ok: false, reason } with a user-friendly message.
- */
 async function checkMicAccess(): Promise<
   { ok: true } | { ok: false; reason: string }
 > {
-  // 1. API not available (e.g. insecure context)
   if (!navigator.mediaDevices?.getUserMedia) {
     return {
       ok: false,
       reason:
-        "Your browser doesn't support microphone access. Please use a modern browser like Chrome, Firefox, or Safari.",
+        "Your browser doesn't support microphone access. Please use Chrome, Firefox, or Safari.",
     };
   }
-
   try {
-    // 2. Try to actually acquire the mic — this is the definitive check.
-    //    It also triggers the browser permission prompt if not yet granted.
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    // Release immediately — we just needed to verify access
     stream.getTracks().forEach((t) => t.stop());
     return { ok: true };
   } catch (err) {
     const e = err as DOMException;
-
     if (e.name === "NotAllowedError" || e.name === "PermissionDeniedError") {
       return {
         ok: false,
         reason:
-          "Microphone access was denied. Please allow microphone permissions in your browser settings and try again.",
+          "Microphone access was denied. Please allow it in your browser settings.",
       };
     }
-
     if (e.name === "NotFoundError" || e.name === "DevicesNotFoundError") {
       return {
         ok: false,
-        reason:
-          "No microphone was detected. Please connect a microphone and try again.",
+        reason: "No microphone detected. Please connect one and try again.",
       };
     }
-
     return {
       ok: false,
-      reason:
-        "Could not access the microphone. Please check your device settings and try again.",
+      reason: "Could not access the microphone. Check your device settings.",
     };
   }
 }
 
 export default function LandingPage() {
   const router = useRouter();
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const sessionId = useMemo(() => crypto.randomUUID(), []);
   const sessionNamespace = `session-${sessionId}`;
 
-  // --- State ---
-  const [documents, setDocuments] = useState<DocumentItem[]>(INITIAL_DOCUMENTS);
-  const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
-  const [voice, setVoice] = useState("Puck");
+  const [documents, setDocuments] =
+    useState<DocumentItem[]>(INITIAL_DOCUMENTS);
   const [buttonState, setButtonState] = useState<StartButtonState>("idle");
-  const [uploadOpen, setUploadOpen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState("");
+  const [uploadFileName, setUploadFileName] = useState("");
 
-  // Mic blocked dialog
   const [micDialogOpen, setMicDialogOpen] = useState(false);
   const [micDialogReason, setMicDialogReason] = useState("");
 
-  // --- Handle pre-session document upload ---
-  const handleFileUploaded = useCallback(
-    async (file: File) => {
+  const [selectedDocs, setSelectedDocs] = useState<string[]>([]);
+
+  const toggleDoc = useCallback((id: string) => {
+    setSelectedDocs((prev) =>
+      prev.includes(id) ? prev.filter((d) => d !== id) : [...prev, id]
+    );
+  }, []);
+
+  // --- Direct file upload (no dialog) ---
+  const handleFileChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      e.target.value = "";
+
       setIsUploading(true);
-      setUploadProgress("Uploading document...");
+      setUploadProgress("Uploading...");
+      setUploadFileName(file.name);
 
       try {
         const formData = new FormData();
@@ -142,21 +136,22 @@ export default function LandingPage() {
         formData.append("sessionId", sessionId);
         formData.append("namespace", sessionNamespace);
 
-        const convertTimer = setTimeout(() => {
-          setUploadProgress("Converting to text...");
-        }, 2000);
-
-        const indexTimer = setTimeout(() => {
-          setUploadProgress("Indexing for search...");
-        }, 12000);
+        const t1 = setTimeout(
+          () => setUploadProgress("Converting to text..."),
+          2000
+        );
+        const t2 = setTimeout(
+          () => setUploadProgress("Indexing for search..."),
+          12000
+        );
 
         const res = await fetch("/api/documents/upload", {
           method: "POST",
           body: formData,
         });
 
-        clearTimeout(convertTimer);
-        clearTimeout(indexTimer);
+        clearTimeout(t1);
+        clearTimeout(t2);
 
         if (!res.ok) {
           const data = await res.json();
@@ -165,41 +160,39 @@ export default function LandingPage() {
 
         const result = await res.json();
 
-        const newDoc: DocumentItem = {
-          id: result.documentId,
-          name: result.title || result.fileName,
-          description: `Uploaded just now — ${result.chunkCount} sections indexed`,
-          type: getFileType(result.fileName),
-          category: "default",
-          chunkCount: result.chunkCount,
-        };
+        setDocuments((prev) => [
+          {
+            id: result.documentId,
+            name: result.title || result.fileName,
+            description: `${result.chunkCount} sections indexed`,
+            type: getFileType(result.fileName),
+            category: "default",
+            chunkCount: result.chunkCount,
+          },
+          ...prev,
+        ]);
+        setSelectedDocs((prev) => [result.documentId, ...prev]);
 
-        setDocuments((prev) => [newDoc, ...prev]);
-        setSelectedDocs((prev) => [...prev, result.documentId]);
-
-        setUploadOpen(false);
-        setButtonState("ready");
+        setUploadProgress("");
       } catch (err) {
         console.error("Upload failed:", err);
         setUploadProgress(
-          err instanceof Error
-            ? `Error: ${err.message}`
-            : "Upload failed. Please try again."
+          err instanceof Error ? err.message : "Upload failed"
         );
         await new Promise((r) => setTimeout(r, 3000));
+        setUploadProgress("");
       } finally {
         setIsUploading(false);
-        setUploadProgress("");
+        setUploadFileName("");
       }
     },
     [sessionId, sessionNamespace]
   );
 
-  // --- Start session (with mic check) ---
+  // --- Start session ---
   const handleStart = useCallback(async () => {
     setButtonState("starting");
 
-    // Check mic before doing anything else
     const mic = await checkMicAccess();
     if (!mic.ok) {
       setMicDialogReason(mic.reason);
@@ -216,7 +209,7 @@ export default function LandingPage() {
           sessionId,
           documentIds: selectedDocs,
           sourceNamespace: sessionNamespace,
-          voice,
+          voice: "Kore",
         }),
       });
 
@@ -234,65 +227,62 @@ export default function LandingPage() {
       console.error("Start session failed:", err);
       setButtonState("idle");
     }
-  }, [selectedDocs, voice, router, sessionId, sessionNamespace]);
+  }, [selectedDocs, router, sessionId, sessionNamespace]);
 
   return (
-    <div className="flex min-h-screen flex-col items-center bg-white dark:bg-zinc-950">
-      {/* Header */}
-      <header className="w-full border-b border-zinc-100 dark:border-zinc-800">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-500 text-white text-sm font-bold">
-              A
-            </div>
-            <span className="text-lg font-semibold tracking-tight">ALISA</span>
-          </div>
-          <p className="text-xs text-zinc-400">AI Live Learning Companion</p>
-        </div>
-      </header>
+    <div className="relative flex min-h-dvh flex-col items-center justify-between overflow-hidden">
+      <VantaFog />
 
-      {/* Main content */}
-      <main className="flex flex-1 flex-col items-center justify-center gap-10 px-6 py-12">
+      {/* Spacer */}
+      <div />
+
+      {/* Center — heading + button */}
+      <main className="relative z-10 flex flex-col items-center gap-10 px-6">
         <div className="text-center">
-          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
+          <h1 className="text-4xl font-bold tracking-tight text-zinc-800 sm:text-5xl">
             Learn by talking
           </h1>
-          <p className="mt-2 text-zinc-500 max-w-md mx-auto">
-            Start a voice conversation with your AI tutor. Select study
-            materials or just jump straight in.
+          <p className="mt-3 max-w-md text-zinc-500">
+            Start a voice conversation with your AI learning companion
           </p>
         </div>
 
         <StartButton
           state={buttonState}
           onClick={handleStart}
-          disabled={buttonState === "processing"}
-        />
-
-        <VoiceSelector selected={voice} onChange={setVoice} />
-
-        <div className="flex w-full max-w-2xl items-center gap-4">
-          <div className="h-px flex-1 bg-zinc-100 dark:bg-zinc-800" />
-          <span className="text-xs text-zinc-400">Study materials</span>
-          <div className="h-px flex-1 bg-zinc-100 dark:bg-zinc-800" />
-        </div>
-
-        <DocumentSelector
-          documents={documents}
-          selectedIds={selectedDocs}
-          onSelectionChange={setSelectedDocs}
-          onUploadClick={() => setUploadOpen(true)}
-          disabled={buttonState === "processing" || buttonState === "starting"}
+          disabled={buttonState === "processing" || isUploading}
         />
       </main>
 
-      {/* Upload dialog */}
-      <UploadDialog
-        open={uploadOpen}
-        onOpenChange={setUploadOpen}
-        onFileUploaded={handleFileUploaded}
-        isUploading={isUploading}
-        uploadProgress={uploadProgress}
+      {/* Bottom — study materials */}
+      <div className="relative z-10 flex w-full flex-col items-center gap-5 px-6 pb-10">
+        <div className="flex w-full max-w-md items-center gap-4">
+          <div className="h-px flex-1 bg-zinc-700/30" />
+          <span className="text-xs font-medium uppercase tracking-wider text-zinc-700">
+            Study Materials
+          </span>
+          <div className="h-px flex-1 bg-zinc-700/30" />
+        </div>
+
+        <DocumentSlider
+          documents={documents}
+          selectedIds={selectedDocs}
+          onToggle={toggleDoc}
+          onUploadClick={() => fileInputRef.current?.click()}
+          disabled={isUploading}
+          isUploading={isUploading}
+          uploadProgress={uploadProgress}
+          uploadFileName={uploadFileName}
+        />
+      </div>
+
+      {/* Hidden file input — triggered by "+" button */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        className="hidden"
+        accept=".pdf,.docx,.txt,.md"
+        onChange={handleFileChange}
       />
 
       {/* Mic blocked dialog */}
