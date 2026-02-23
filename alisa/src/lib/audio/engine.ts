@@ -1,13 +1,19 @@
 // src/lib/audio/engine.ts
 //
 // Manages mic capture (16kHz PCM → base64) and audio playback (24kHz PCM).
-// Uses AudioWorklet for low-latency mic capture and a queue-based
-// playback system that supports flush on interruption.
+// Uses AudioWorklet for low-latency mic capture and gapless scheduled
+// playback that eliminates crackling/clicks between chunks.
 
 type AudioChunkHandler = (base64: string) => void;
 
 const MIC_SAMPLE_RATE = 16000;
 const PLAYBACK_SAMPLE_RATE = 24000;
+
+// Fade ramp length in samples (at playback rate) — ~0.5ms at 24kHz
+const FADE_SAMPLES = 12;
+
+// Small buffer ahead of "now" to avoid scheduling in the past (seconds)
+const SCHEDULE_AHEAD = 0.02;
 
 export class AudioEngine {
   private audioContext: AudioContext | null = null;
@@ -16,10 +22,11 @@ export class AudioEngine {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private onAudioChunk: AudioChunkHandler | null = null;
 
-  // Playback
+  // Playback — gapless scheduling
   private playbackQueue: AudioBuffer[] = [];
+  private scheduledSources: AudioBufferSourceNode[] = [];
+  private nextPlayTime = 0;
   private isPlaying = false;
-  private currentSource: AudioBufferSourceNode | null = null;
   private _isMicActive = false;
 
   get isMicActive() {
@@ -57,12 +64,10 @@ export class AudioEngine {
 
     this.onAudioChunk = onChunk;
 
-    // Resume context if suspended (browser autoplay policy)
     if (this.audioContext.state === "suspended") {
       await this.audioContext.resume();
     }
 
-    // Get mic stream
     this.micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         sampleRate: { ideal: 48000 },
@@ -73,14 +78,12 @@ export class AudioEngine {
       },
     });
 
-    // Create source → worklet pipeline
     this.micSource = this.audioContext.createMediaStreamSource(this.micStream);
     this.micNode = new AudioWorkletNode(
       this.audioContext,
       "audio-capture-processor"
     );
 
-    // Listen for PCM chunks from the worklet
     this.micNode.port.onmessage = (e) => {
       if (e.data.type === "audio" && this.onAudioChunk) {
         const base64 = this.arrayBufferToBase64(e.data.data);
@@ -89,7 +92,6 @@ export class AudioEngine {
     };
 
     this.micSource.connect(this.micNode);
-    // Don't connect to destination — we don't want to hear our own mic
     this.micNode.connect(this.audioContext.createGain());
     this._isMicActive = true;
   }
@@ -109,71 +111,98 @@ export class AudioEngine {
   }
 
   /**
-   * Enqueue raw PCM audio (24kHz, 16-bit, mono) for playback.
-   * @param pcmData - ArrayBuffer of raw PCM bytes from Gemini
+   * Enqueue raw PCM audio (24kHz, 16-bit, mono) for gapless playback.
+   * Upsamples to context rate, applies boundary smoothing, and schedules
+   * precisely on the audio clock to eliminate gaps/clicks.
    */
   playAudio(pcmData: ArrayBuffer) {
     if (!this.audioContext) return;
 
+    // Step 1: Int16 → Float32
     const int16 = new Int16Array(pcmData);
-    const float32 = new Float32Array(int16.length);
+    let float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768;
     }
 
-    const audioBuffer = this.audioContext.createBuffer(
-      1,
-      float32.length,
-      PLAYBACK_SAMPLE_RATE
-    );
-    audioBuffer.getChannelData(0).set(float32);
-    this.playbackQueue.push(audioBuffer);
+    // Step 2: Apply fade-in/fade-out ramp to smooth chunk boundaries
+    float32 = applyBoundaryFade(float32, FADE_SAMPLES);
 
-    if (!this.isPlaying) {
-      this.playNext();
+    // Step 3: Upsample from 24kHz to context sample rate (e.g. 48kHz)
+    const ctxRate = this.audioContext.sampleRate;
+    if (ctxRate !== PLAYBACK_SAMPLE_RATE) {
+      float32 = upsample(float32, PLAYBACK_SAMPLE_RATE, ctxRate);
+    }
+
+    // Step 4: Create AudioBuffer at the context's native rate
+    const buf = this.audioContext.createBuffer(1, float32.length, ctxRate);
+    buf.getChannelData(0).set(float32);
+
+    // Step 5: Schedule for gapless playback
+    this.playbackQueue.push(buf);
+    this.scheduleBuffers();
+  }
+
+  /**
+   * Schedule queued buffers back-to-back on the audio timeline.
+   * Uses precise start times so there are zero gaps between chunks.
+   */
+  private scheduleBuffers() {
+    if (!this.audioContext || this.playbackQueue.length === 0) return;
+
+    const now = this.audioContext.currentTime;
+
+    // If nothing is playing or we've fallen behind, reset timeline
+    if (!this.isPlaying || this.nextPlayTime < now) {
+      this.nextPlayTime = now + SCHEDULE_AHEAD;
+    }
+
+    this.isPlaying = true;
+
+    while (this.playbackQueue.length > 0) {
+      const buf = this.playbackQueue.shift()!;
+      const src = this.audioContext.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.audioContext.destination);
+
+      // Schedule at exact time — no gaps
+      src.start(this.nextPlayTime);
+      this.nextPlayTime += buf.duration;
+
+      // Track source so we can stop it on flush
+      this.scheduledSources.push(src);
+
+      // Clean up when done
+      src.onended = () => {
+        const idx = this.scheduledSources.indexOf(src);
+        if (idx !== -1) this.scheduledSources.splice(idx, 1);
+
+        // Mark not playing when all sources have finished
+        if (this.scheduledSources.length === 0 && this.playbackQueue.length === 0) {
+          this.isPlaying = false;
+        }
+      };
     }
   }
 
   /**
-   * Flush the playback queue and stop current audio.
+   * Flush the playback queue and stop all scheduled audio.
    * Called on interruption (user starts speaking while AI is talking).
    */
   flush() {
     this.playbackQueue = [];
-    if (this.currentSource) {
+
+    for (const src of this.scheduledSources) {
       try {
-        this.currentSource.stop();
+        src.stop();
       } catch {
         // already stopped
       }
-      this.currentSource = null;
     }
+    this.scheduledSources = [];
+
     this.isPlaying = false;
-  }
-
-  /**
-   * Play the next buffer in the queue.
-   */
-  private playNext() {
-    if (!this.audioContext || this.playbackQueue.length === 0) {
-      this.isPlaying = false;
-      return;
-    }
-
-    this.isPlaying = true;
-    const buffer = this.playbackQueue.shift()!;
-    const source = this.audioContext.createBufferSource();
-    source.buffer = buffer;
-    source.connect(this.audioContext.destination);
-
-    this.currentSource = source;
-
-    source.onended = () => {
-      this.currentSource = null;
-      this.playNext();
-    };
-
-    source.start();
+    this.nextPlayTime = 0;
   }
 
   /**
@@ -205,4 +234,59 @@ export class AudioEngine {
     }
     return btoa(binary);
   }
+}
+
+// -----------------------------------------------
+// Audio processing utilities
+// -----------------------------------------------
+
+/**
+ * Upsample audio using linear interpolation.
+ * Same technique as the mic capture worklet's downsample, but in reverse.
+ */
+function upsample(
+  input: Float32Array,
+  inputRate: number,
+  outputRate: number
+): Float32Array {
+  if (inputRate === outputRate) return input;
+
+  const ratio = inputRate / outputRate;
+  const length = Math.floor(input.length / ratio);
+  const output = new Float32Array(length);
+
+  for (let i = 0; i < length; i++) {
+    const idx = i * ratio;
+    const lo = Math.floor(idx);
+    const hi = Math.min(lo + 1, input.length - 1);
+    const frac = idx - lo;
+    output[i] = input[lo] * (1 - frac) + input[hi] * frac;
+  }
+
+  return output;
+}
+
+/**
+ * Apply a short cosine fade-in and fade-out ramp to chunk boundaries.
+ * Eliminates discontinuity clicks between consecutive chunks.
+ * ~0.5ms ramp is inaudible but prevents sharp waveform jumps.
+ */
+function applyBoundaryFade(
+  samples: Float32Array,
+  fadeSamples: number
+): Float32Array {
+  // Don't mutate the original — copy first
+  const out = new Float32Array(samples);
+  const len = out.length;
+  const fade = Math.min(fadeSamples, Math.floor(len / 2));
+
+  for (let i = 0; i < fade; i++) {
+    // Cosine ramp: 0 → 1 (smoother than linear)
+    const t = i / fade;
+    const gain = 0.5 * (1 - Math.cos(Math.PI * t));
+    out[i] *= gain;           // fade in
+    out[len - 1 - i] *= gain; // fade out
+  }
+
+  return out;
 }
