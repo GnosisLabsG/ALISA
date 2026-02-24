@@ -39,17 +39,17 @@ export function StartButton({ state, onClick, disabled }: StartButtonProps) {
           onClick={onClick}
           disabled={disabled || isLoading}
           className={cn(
-            "group relative flex h-44 w-44 items-center justify-center rounded-full",
+            "group relative flex h-52 w-52 items-center justify-center rounded-full",
             "border border-white/50 overflow-hidden",
-            "shadow-xl shadow-violet-500/10",
             "transition-all duration-300",
-            "hover:shadow-2xl hover:shadow-violet-500/20 hover:scale-105",
+            "hover:scale-105",
             "active:scale-100",
             "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:scale-100",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400/50",
             state === "ready" &&
-              "ring-2 ring-violet-400/40 shadow-2xl shadow-violet-500/20"
+              "ring-2 ring-violet-400/40"
           )}
+          style={{ boxShadow: "rgba(0, 0, 0, 0.1) 0px 10px 50px" }}
         >
           {/* Animated fog gradient background */}
           <div
@@ -87,7 +87,7 @@ export function StartButton({ state, onClick, disabled }: StartButtonProps) {
                 "font-semibold text-zinc-700",
                 isLoading ? "text-sm" : ""
               )}
-              style={!isLoading ? { fontSize: "28px" } : undefined}
+              style={!isLoading ? { fontSize: "38px" } : undefined}
             >
               {labels[state]}
             </span>
