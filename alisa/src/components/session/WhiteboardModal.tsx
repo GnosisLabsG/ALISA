@@ -39,7 +39,7 @@ export function WhiteboardModal({
         )}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-zinc-200/60 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-zinc-200/60 px-5 py-3.5 bg-white">
           <h2 className="text-sm font-semibold text-zinc-700">{title}</h2>
           <div className="flex items-center gap-1">
             {items.length > 0 && (
@@ -62,7 +62,7 @@ export function WhiteboardModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-auto p-6">
+        <div className="flex-1 overflow-auto p-6 bg-white">
           <Whiteboard items={items} onRemoveItem={onRemoveItem} />
         </div>
       </div>

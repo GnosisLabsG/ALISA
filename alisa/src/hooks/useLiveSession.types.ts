@@ -23,7 +23,9 @@ export type DocumentUploadStatus =
 
 export interface WhiteboardItem {
   id: string;
-  contentType: "latex" | "image" | "table" | "code" | "steps" | "text";
+  // "markdown" is the new unified type — AI writes rich markdown
+  // Legacy types kept for backward compatibility
+  contentType: "markdown" | "latex" | "image" | "table" | "code" | "steps" | "text";
   content: string;
   title?: string;
   addedAt: number;

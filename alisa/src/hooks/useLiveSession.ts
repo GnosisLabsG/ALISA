@@ -20,8 +20,6 @@ import {
   RECONNECT_CODES,
 } from "@/lib/constants";
 
-// Auto-dismiss upload UI timeout removed — AI controls dismissal via hide_upload_ui
-
 // --- Whiteboard serializer for get_whiteboard_contents ---
 
 function serializeWhiteboard(items: WhiteboardItem[]): string {
@@ -116,7 +114,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     setUploadUIMessage("");
   });
 
-  // --- Tool call handler (no external callback deps — keeps chain stable) ---
+  // --- Tool call handler ---
   const handleToolCall = useCallback(
     async (id: string, name: string, args: Record<string, unknown>) => {
       const client = clientRef.current;
@@ -150,8 +148,8 @@ export function useLiveSession(): UseLiveSessionReturn {
                 count: data.chunks.length,
                 note:
                   "Use these results to answer the student. If results contain " +
-                  "<image-link> URLs, use add_to_whiteboard with content_type 'image' to display them. " +
-                  "If results contain $LaTeX$, use add_to_whiteboard with content_type 'latex' to render equations.",
+                  "image URLs, embed them in your whiteboard markdown with ![alt](url). " +
+                  "If results contain LaTeX, include it naturally with $ or $$ delimiters.",
               });
             } else {
               client.sendToolResponse(id, name, {
@@ -171,8 +169,10 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "add_to_whiteboard": {
           const newItem: WhiteboardItem = {
             id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            contentType: args.content_type as WhiteboardItem["contentType"],
+            contentType: "markdown",
             content: args.content as string,
+            // title kept for backward compat — AI now writes headings
+            // directly in the markdown content instead
             title: args.title as string | undefined,
             addedAt: Date.now(),
           };
@@ -587,7 +587,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
 
-    // Tell the AI the upload has started — short structured tag only
+    // Tell the AI the upload has started
     clientRef.current?.sendText(
       `[UPLOAD_EVENT: STARTED] filename: "${file.name}"`
     );
@@ -623,7 +623,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setDocumentUploadStatus("done");
 
-      // Structured completion tag
       clientRef.current?.sendText(
         `[UPLOAD_EVENT: COMPLETE] filename: "${result.title || result.fileName}", chunks: ${result.chunkCount}`
       );

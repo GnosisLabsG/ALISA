@@ -27,32 +27,36 @@ export const SESSION_TOOLS: Tool[] = [
       {
         name: "add_to_whiteboard",
         description:
-          "Add visual content to the whiteboard. Each call APPENDS a new item — " +
-          "previous items remain visible. The whiteboard panel will automatically " +
-          "open when content is added. Use this whenever you need to show " +
-          "math equations, step-by-step solutions, images, tables, or code. " +
+          "Write content to the whiteboard — like a teacher writing on a board. " +
+          "Each call APPENDS a new section below existing content. The whiteboard " +
+          "panel opens automatically when you write to it.\n\n" +
+          "Write in rich markdown that can freely mix:\n" +
+          "- Text and explanations\n" +
+          "- Math using $inline$ and $$display$$ LaTeX delimiters\n" +
+          "- Code blocks with ```language fences\n" +
+          "- Tables using GFM markdown table syntax\n" +
+          "- Images using ![alt](url) for knowledge base image URLs\n" +
+          "- Numbered lists (rendered as visual step cards)\n" +
+          "- Headings, bold, italic, bullet lists\n\n" +
+          "Write naturally — combine text with equations, mix explanations with code, " +
+          "flow from one idea to the next. Don't separate things that belong together.\n\n" +
+          "Example: Instead of making separate calls for an equation and its explanation, " +
+          "write it all in one call:\n" +
+          '  "## Quadratic Formula\\n\\n$$x = \\\\frac{-b \\\\pm \\\\sqrt{b^2-4ac}}{2a}$$\\n\\n' +
+          'where $a$, $b$, $c$ are the coefficients from $ax^2 + bx + c = 0$."\n\n' +
           "Do NOT use this just to open an empty whiteboard — use open_whiteboard instead.",
         parameters: {
           type: "OBJECT",
           properties: {
-            content_type: {
-              type: "STRING",
-              enum: ["latex", "image", "table", "code", "steps", "text"],
-              description: "The type of content to display on the whiteboard",
-            },
             content: {
               type: "STRING",
               description:
-                "The content to render. LaTeX string for math, URL for images, " +
-                "HTML for tables, markdown for steps, code string for code, " +
-                "or plain text/markdown for general written content like stories, summaries, essays, notes, etc.",
-            },
-            title: {
-              type: "STRING",
-              description: "A short title for this whiteboard item",
+                "Rich markdown content to write to the whiteboard. Can contain " +
+                "text, LaTeX math ($inline$ and $$display$$), ```code blocks```, " +
+                "markdown tables, ![images](url), numbered lists, headings, etc.",
             },
           },
-          required: ["content_type", "content"],
+          required: ["content"],
         },
       },
       {
@@ -86,9 +90,7 @@ export const SESSION_TOOLS: Tool[] = [
           "Use when the student asks to 'open the whiteboard', 'show the board', " +
           "or 'pull up the whiteboard' without requesting specific content. " +
           "If the whiteboard already has items, they will be visible. " +
-          "If it's empty, the student will see an empty whiteboard. " +
-          "Do NOT use show_whiteboard to open an empty board — that would create " +
-          "an unwanted placeholder item.",
+          "If it's empty, the student will see an empty whiteboard.",
         parameters: {
           type: "OBJECT",
           properties: {},
@@ -114,17 +116,14 @@ export const SESSION_TOOLS: Tool[] = [
           "Show the document upload button to the student. There is NO upload button " +
           "visible by default — this is the ONLY way for the student to upload files. " +
           "Call this when the student mentions wanting to share, upload, or give you a " +
-          "document, PDF, textbook, notes, or other learning material. The button will " +
-          "appear with an animation near the conversation controls. After the student " +
-          "picks a file, the button disappears and the system handles processing " +
-          "automatically — you will receive a system message when it's done.",
+          "document, PDF, textbook, notes, or other learning material.",
         parameters: {
           type: "OBJECT",
           properties: {
             message: {
               type: "STRING",
               description:
-                "A short, friendly message shown next to the upload button (e.g., 'Tap here to upload your file')",
+                "A short, friendly message shown next to the upload button",
             },
           },
           required: ["message"],
@@ -134,9 +133,7 @@ export const SESSION_TOOLS: Tool[] = [
         name: "hide_upload_ui",
         description:
           "Hide/dismiss the document upload button from the screen. " +
-          "Use this when the student changes their mind about uploading, " +
-          "says 'never mind', 'cancel', or otherwise indicates they no longer " +
-          "want to upload a document.",
+          "Use this when the student changes their mind about uploading.",
         parameters: {
           type: "OBJECT",
           properties: {},
