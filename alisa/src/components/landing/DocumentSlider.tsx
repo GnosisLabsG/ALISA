@@ -56,7 +56,7 @@ export function DocumentSlider({
         <button
           onClick={onUploadClick}
           disabled={disabled}
-          className="flex h-48 w-44 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-zinc-400/30 bg-white/10 text-zinc-500 backdrop-blur-sm transition-all hover:border-violet-400/50 hover:bg-white/20 hover:text-violet-600 hover:scale-[1.03] active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+          className="flex h-48 w-44 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-zinc-400/30 bg-white/10 text-zinc-500 backdrop-blur-sm transition-all hover:border-violet-400/50 hover:bg-white/20 hover:text-violet-600 hover:scale-[1.03] active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           title="Upload document"
         >
           <Plus className="h-6 w-6" />

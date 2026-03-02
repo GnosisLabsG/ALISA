@@ -60,7 +60,7 @@ export function DocumentCard({ document, selected, onToggle }: DocumentCardProps
     <button
       onClick={() => onToggle(document.id)}
       className={cn(
-        "group relative flex flex-col gap-3 rounded-2xl p-4 text-left",
+        "group relative flex flex-col gap-3 rounded-2xl p-4 text-left cursor-pointer",
         CARD_HEIGHT, CARD_WIDTH,
         "overflow-hidden border transition-all duration-300",
         "hover:scale-[1.03] hover:shadow-xl active:scale-[0.98]",

@@ -39,7 +39,7 @@ export function StartButton({ state, onClick, disabled }: StartButtonProps) {
           onClick={onClick}
           disabled={disabled || isLoading}
           className={cn(
-            "group relative flex h-52 w-52 items-center justify-center rounded-full",
+            "group relative flex h-52 w-52 items-center justify-center rounded-full cursor-pointer",
             "border border-white/50 overflow-hidden",
             "transition-all duration-300",
             "hover:scale-105",

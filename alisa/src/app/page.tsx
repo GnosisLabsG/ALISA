@@ -7,6 +7,7 @@ import {
   StartButton,
   VantaFog,
   MicBlockedDialog,
+  InfoButton,
   type DocumentItem,
   type StartButtonState,
 } from "@/components/landing";
@@ -603,6 +604,8 @@ export default function Page() {
         accept=".pdf,.docx,.txt,.md"
         onChange={handleFileChange}
       />
+      {/* ====== INFO BUTTON ====== */}
+      <InfoButton />
     </div>
   );
 }

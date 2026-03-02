@@ -51,7 +51,7 @@ export function MicBlockedDialog({
         <div className="flex justify-center pt-3">
           <button
             onClick={() => onOpenChange(false)}
-            className="rounded-xl border border-zinc-200 bg-white px-6 py-2.5 text-sm font-medium text-zinc-700 transition-all hover:bg-zinc-50 hover:shadow-lg active:scale-[0.98]"
+            className="rounded-xl border border-zinc-200 bg-white px-6 py-2.5 text-sm font-medium text-zinc-700 transition-all hover:bg-zinc-50 hover:shadow-lg active:scale-[0.98] cursor-pointer"
           >
             Got it
           </button>
