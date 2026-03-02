@@ -55,6 +55,8 @@ export interface LiveSessionState {
   error: string | null;
   documentUploadStatus: DocumentUploadStatus;
   documentUploadError: string | null;
+  whiteboardHideRequested: boolean;
+  whiteboardShowRequested: boolean;
 }
 
 export interface LiveSessionActions {
@@ -69,6 +71,8 @@ export interface LiveSessionActions {
   onImageCaptured: (base64: string, mimeType: string) => void;
   uploadDocument: (file: File) => Promise<void>;
   clearUploadStatus: () => void;
+  clearWhiteboardHideRequest: () => void;
+  clearWhiteboardShowRequest: () => void;
 }
 
 export type UseLiveSessionReturn = LiveSessionState & LiveSessionActions;

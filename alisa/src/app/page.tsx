@@ -177,6 +177,22 @@ export default function Page() {
     prevWbCount.current = session.whiteboard.length;
   }, [session.whiteboard.length]);
 
+  // AI requested whiteboard hide → close panel and clear the flag
+  useEffect(() => {
+    if (session.whiteboardHideRequested) {
+      setWbOpen(false);
+      session.clearWhiteboardHideRequest();
+    }
+  }, [session.whiteboardHideRequested, session.clearWhiteboardHideRequest]);
+
+  // AI requested whiteboard open → open panel and clear the flag
+  useEffect(() => {
+    if (session.whiteboardShowRequested) {
+      setWbOpen(true);
+      session.clearWhiteboardShowRequest();
+    }
+  }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
+
   // -----------------------------------------------
   // Landing handlers
   // -----------------------------------------------
@@ -513,6 +529,10 @@ export default function Page() {
           micLevel={session.micLevel}
           onEnd={handleEnd}
           onCloseWhiteboard={() => setWbOpen(false)}
+          showUploadButton={session.showUploadUI}
+          uploadDisabled={isUploadBusy}
+          onFileSelected={handleSessionFile}
+          onDismissUpload={session.dismissUploadUI}
         />
       )}
 
@@ -604,8 +624,8 @@ export default function Page() {
         accept=".pdf,.docx,.txt,.md"
         onChange={handleFileChange}
       />
-      {/* ====== INFO BUTTON ====== */}
-      <InfoButton />
+      {/* ====== INFO BUTTON (landing only) ====== */}
+      {!leaving && <InfoButton />}
     </div>
   );
 }

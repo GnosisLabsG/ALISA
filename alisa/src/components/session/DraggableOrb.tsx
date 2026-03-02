@@ -1,13 +1,13 @@
 // src/components/session/DraggableOrb.tsx
 //
-// Compact draggable card that appears when the whiteboard is open.
-// Contains the VoiceOrb (compact), status label, and control buttons
-// all inside a single glass card. Draggable via pointer events.
+// Minimal draggable orb that floats over the whiteboard.
+// Tap to reveal radial action buttons; tap again or pick an action to dismiss.
+// No card, no container — just the orb and its expanding menu.
 
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PhoneOff, X } from "lucide-react";
+import { PhoneOff, Upload, X } from "lucide-react";
 import { VoiceOrb } from "./VoiceOrb";
 import { cn } from "@/lib/utils";
 import type { AISpeakingState } from "@/hooks/useLiveSession.types";
@@ -17,6 +17,31 @@ interface DraggableOrbProps {
   micLevel: number;
   onEnd: () => void;
   onCloseWhiteboard: () => void;
+  showUploadButton?: boolean;
+  uploadDisabled?: boolean;
+  onFileSelected?: (file: File) => void;
+  onDismissUpload?: () => void;
+}
+
+// Radial placement: angle in degrees, distance from center
+interface RadialAction {
+  key: string;
+  angle: number;
+  icon: React.ReactNode;
+  className: string;
+  title: string;
+  onClick?: () => void;
+  isUpload?: boolean;
+}
+
+const RADIAL_DISTANCE = 72;
+
+function getTransform(angle: number, distance: number, open: boolean) {
+  if (!open) return "translate(0px, 0px) scale(0)";
+  const rad = (angle * Math.PI) / 180;
+  const x = Math.cos(rad) * distance;
+  const y = Math.sin(rad) * distance;
+  return `translate(${x}px, ${y}px) scale(1)`;
 }
 
 export function DraggableOrb({
@@ -24,23 +49,38 @@ export function DraggableOrb({
   micLevel,
   onEnd,
   onCloseWhiteboard,
+  showUploadButton,
+  uploadDisabled,
+  onFileSelected,
+  onDismissUpload,
 }: DraggableOrbProps) {
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const isDragging = useRef(false);
+  const didDrag = useRef(false);
   const dragStart = useRef({ pointerX: 0, pointerY: 0, origX: 0, origY: 0 });
 
-  // Default position: bottom-right with some padding
+  // Default position: bottom-right
   useEffect(() => {
     setPos({
-      x: window.innerWidth - 190,
-      y: window.innerHeight - 260,
+      x: window.innerWidth - 120,
+      y: window.innerHeight - 120,
     });
   }, []);
 
+  // Auto-open menu when upload button appears
+  useEffect(() => {
+    if (showUploadButton) {
+      setMenuOpen(true);
+    }
+  }, [showUploadButton]);
+
+  // --- Drag handlers ---
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
       if (!pos) return;
       isDragging.current = true;
+      didDrag.current = false;
       dragStart.current = {
         pointerX: e.clientX,
         pointerY: e.clientY,
@@ -56,70 +96,166 @@ export function DraggableOrb({
     if (!isDragging.current) return;
     const dx = e.clientX - dragStart.current.pointerX;
     const dy = e.clientY - dragStart.current.pointerY;
+    // Only count as drag if moved more than 5px
+    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
+      didDrag.current = true;
+    }
     setPos({
-      x: Math.max(8, Math.min(window.innerWidth - 180, dragStart.current.origX + dx)),
-      y: Math.max(8, Math.min(window.innerHeight - 250, dragStart.current.origY + dy)),
+      x: Math.max(40, Math.min(window.innerWidth - 40, dragStart.current.origX + dx)),
+      y: Math.max(40, Math.min(window.innerHeight - 40, dragStart.current.origY + dy)),
     });
   }, []);
 
   const onPointerUp = useCallback(() => {
     isDragging.current = false;
+    // Only toggle menu if it was a tap (no drag)
+    if (!didDrag.current) {
+      setMenuOpen((v) => !v);
+    }
+    didDrag.current = false;
+  }, []);
+
+  // Close menu when an action is taken
+  const withClose = useCallback((fn: () => void) => {
+    return () => {
+      setMenuOpen(false);
+      fn();
+    };
   }, []);
 
   if (!pos) return null;
 
+  // Build radial actions dynamically
+  const actions: RadialAction[] = [];
+
+  // Distribute evenly upward (arc from 200° to 340° — above and to sides)
+  const baseActions = [
+    {
+      key: "close-wb",
+      icon: <X className="h-4 w-4" />,
+      className: "border border-white/40 bg-white/70 text-zinc-600 hover:bg-white/90 backdrop-blur-sm",
+      title: "Close whiteboard",
+      onClick: withClose(onCloseWhiteboard),
+    },
+    {
+      key: "end",
+      icon: <PhoneOff className="h-4 w-4" />,
+      className: "bg-red-500 text-white hover:bg-red-600",
+      title: "End session",
+      onClick: withClose(onEnd),
+    },
+  ];
+
+  if (showUploadButton) {
+    baseActions.push({
+      key: "upload",
+      icon: <Upload className="h-4 w-4" />,
+      className: cn(
+        "bg-blue-500 text-white hover:bg-blue-600",
+        uploadDisabled && "opacity-50 pointer-events-none"
+      ),
+      title: "Upload document",
+      onClick: undefined, // handled by file input
+    });
+  }
+
+  // Arc below the orb: 0°=right, 90°=down, 180°=left
+  // Spread from 30° to 150° so buttons fan out beneath
+  const count = baseActions.length;
+  const arcStart = 40;
+  const arcEnd = 140;
+  const step = count > 1 ? (arcEnd - arcStart) / (count - 1) : 0;
+
+  baseActions.forEach((action, i) => {
+    actions.push({
+      ...action,
+      angle: count === 1 ? 90 : arcStart + step * i,
+      isUpload: action.key === "upload",
+    });
+  });
+
   return (
     <div
-      className="fixed z-30 animate-in fade-in slide-in-from-bottom-4 duration-300"
-      style={{ left: pos.x, top: pos.y }}
+      className="fixed z-30 animate-in fade-in zoom-in-75 duration-300"
+      style={{
+        left: pos.x,
+        top: pos.y,
+        transform: "translate(-50%, -50%)",
+      }}
     >
-      {/* Single glass card containing everything */}
+      {/* Radial action buttons */}
+      {actions.map((action, i) => (
+        <div
+          key={action.key}
+          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+          style={{
+            transform: `translate(0%, 50%) ${getTransform(action.angle, RADIAL_DISTANCE, menuOpen)}`,
+            transition: `transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1) ${menuOpen ? i * 50 : 0}ms, opacity 0.2s ease ${menuOpen ? i * 50 : 0}ms`,
+            opacity: menuOpen ? 1 : 0,
+            pointerEvents: menuOpen ? "auto" : "none",
+          }}
+        >
+          {action.isUpload ? (
+            <label
+              className={cn(
+                "flex h-11 w-11 cursor-pointer items-center justify-center rounded-full shadow-lg transition-all active:scale-90",
+                action.className
+              )}
+              title={action.title}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {action.icon}
+              <input
+                type="file"
+                className="hidden"
+                accept=".pdf,.docx,.txt,.md"
+                disabled={uploadDisabled}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f && onFileSelected) {
+                    onFileSelected(f);
+                    onDismissUpload?.();
+                  }
+                  e.target.value = "";
+                  setMenuOpen(false);
+                }}
+              />
+            </label>
+          ) : (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                action.onClick?.();
+              }}
+              className={cn(
+                "flex h-11 w-11 items-center justify-center rounded-full shadow-lg transition-all active:scale-90",
+                action.className
+              )}
+              title={action.title}
+            >
+              {action.icon}
+            </button>
+          )}
+        </div>
+      ))}
+
+      {/* The orb itself — draggable + tappable */}
       <div
-        className={cn(
-          "flex flex-col items-center gap-3 rounded-2xl border border-white/40 bg-white/60 px-5 pb-4 pt-4 shadow-xl backdrop-blur-xl",
-          "cursor-grab touch-none select-none active:cursor-grabbing"
-        )}
+        className="relative cursor-grab touch-none select-none active:cursor-grabbing"
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
       >
-        {/* Orb — no status label here, we render it ourselves below */}
-        <div className="relative">
-          <VoiceOrb aiState={aiState} micLevel={micLevel} compact />
-        </div>
-
-        {/* Status label inside the card */}
-        <span
-          className={cn(
-            "text-[11px] font-medium text-zinc-800",
-            "-mt-1"
-          )}
-        >
-          {aiState === "idle" && "Listening..."}
-          {aiState === "speaking" && "Speaking"}
-          {aiState === "thinking" && "Thinking..."}
-        </span>
-
-        {/* Control buttons inside the card */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={(e) => { e.stopPropagation(); onEnd(); }}
-            onPointerDown={(e) => e.stopPropagation()}
-            className="flex h-10 w-10 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-all hover:bg-red-600 active:scale-95"
-            title="End session"
-          >
-            <PhoneOff className="h-4 w-4" />
-          </button>
-          <button
-            onClick={(e) => { e.stopPropagation(); onCloseWhiteboard(); }}
-            onPointerDown={(e) => e.stopPropagation()}
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-white/40 bg-white/50 text-zinc-600 backdrop-blur-sm transition-all hover:bg-white/80"
-            title="Close whiteboard"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        <VoiceOrb aiState={aiState} micLevel={micLevel} compact />
       </div>
+
+      {/* Backdrop to close menu when tapping outside */}
+      {menuOpen && (
+        <div
+          className="fixed inset-0 -z-10"
+          onClick={() => setMenuOpen(false)}
+        />
+      )}
     </div>
   );
 }

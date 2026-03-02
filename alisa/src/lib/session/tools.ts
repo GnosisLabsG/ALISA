@@ -25,12 +25,13 @@ export const SESSION_TOOLS: Tool[] = [
         },
       },
       {
-        name: "show_whiteboard",
+        name: "add_to_whiteboard",
         description:
           "Add visual content to the whiteboard. Each call APPENDS a new item — " +
-          "previous items remain visible. Use this whenever you need to show " +
+          "previous items remain visible. The whiteboard panel will automatically " +
+          "open when content is added. Use this whenever you need to show " +
           "math equations, step-by-step solutions, images, tables, or code. " +
-          "The whiteboard scrolls so students can see the full history.",
+          "Do NOT use this just to open an empty whiteboard — use open_whiteboard instead.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -79,6 +80,35 @@ export const SESSION_TOOLS: Tool[] = [
         },
       },
       {
+        name: "open_whiteboard",
+        description:
+          "Open/show the whiteboard panel without adding any content. " +
+          "Use when the student asks to 'open the whiteboard', 'show the board', " +
+          "or 'pull up the whiteboard' without requesting specific content. " +
+          "If the whiteboard already has items, they will be visible. " +
+          "If it's empty, the student will see an empty whiteboard. " +
+          "Do NOT use show_whiteboard to open an empty board — that would create " +
+          "an unwanted placeholder item.",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
+        },
+      },
+      {
+        name: "hide_whiteboard",
+        description:
+          "Close/hide the whiteboard panel without clearing its contents. " +
+          "The items remain saved and will reappear when the whiteboard is opened again. " +
+          "Use when the student says 'close the whiteboard', 'hide the board', " +
+          "'put that away', or otherwise wants the panel dismissed but not erased.",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
+        },
+      },
+      {
         name: "show_upload_ui",
         description:
           "Show the document upload button to the student. There is NO upload button " +
@@ -98,6 +128,19 @@ export const SESSION_TOOLS: Tool[] = [
             },
           },
           required: ["message"],
+        },
+      },
+      {
+        name: "hide_upload_ui",
+        description:
+          "Hide/dismiss the document upload button from the screen. " +
+          "Use this when the student changes their mind about uploading, " +
+          "says 'never mind', 'cancel', or otherwise indicates they no longer " +
+          "want to upload a document.",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
         },
       },
       {

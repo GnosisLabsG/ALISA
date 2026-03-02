@@ -29,7 +29,7 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
     <div
       className={cn(
         "relative flex items-center justify-center transition-all duration-500",
-        compact ? "h-24 w-24" : "h-52 w-52"
+        compact ? "h-28 w-28" : "h-52 w-52"
       )}
     >
       {/* Mic level ring */}
@@ -72,7 +72,7 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
         className={cn(
           "relative flex items-center justify-center rounded-full overflow-hidden",
           "border border-white/50 transition-all duration-300",
-          compact ? "h-20 w-20" : "h-44 w-44",
+          compact ? "h-24 w-24" : "h-44 w-44",
           aiState === "speaking" && "scale-105",
         )}
         style={{ boxShadow: "rgba(0, 0, 0, 0.1) 0px 10px 50px" }}

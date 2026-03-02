@@ -20,8 +20,7 @@ import {
   RECONNECT_CODES,
 } from "@/lib/constants";
 
-// Auto-dismiss upload UI after this many ms if no file is selected
-const UPLOAD_UI_AUTO_DISMISS_MS = 30_000;
+// Auto-dismiss upload UI timeout removed — AI controls dismissal via hide_upload_ui
 
 // --- Whiteboard serializer for get_whiteboard_contents ---
 
@@ -56,6 +55,8 @@ export function useLiveSession(): UseLiveSessionReturn {
   const [documentUploadStatus, setDocumentUploadStatus] =
     useState<DocumentUploadStatus>(null);
   const [documentUploadError, setDocumentUploadError] = useState<string | null>(null);
+  const [whiteboardHideRequested, setWhiteboardHideRequested] = useState(false);
+  const [whiteboardShowRequested, setWhiteboardShowRequested] = useState(false);
 
   // --- Refs ---
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -104,11 +105,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     if (uploadDismissTimerRef.current) clearTimeout(uploadDismissTimerRef.current);
     setShowUploadUI(true);
     setUploadUIMessage(message);
-    uploadDismissTimerRef.current = setTimeout(() => {
-      setShowUploadUI(false);
-      setUploadUIMessage("");
-      uploadDismissTimerRef.current = null;
-    }, UPLOAD_UI_AUTO_DISMISS_MS);
   });
 
   const hideUploadButtonRef = useRef(() => {
@@ -154,8 +150,8 @@ export function useLiveSession(): UseLiveSessionReturn {
                 count: data.chunks.length,
                 note:
                   "Use these results to answer the student. If results contain " +
-                  "<image-link> URLs, use show_whiteboard with content_type 'image' to display them. " +
-                  "If results contain $LaTeX$, use show_whiteboard with content_type 'latex' to render equations.",
+                  "<image-link> URLs, use add_to_whiteboard with content_type 'image' to display them. " +
+                  "If results contain $LaTeX$, use add_to_whiteboard with content_type 'latex' to render equations.",
               });
             } else {
               client.sendToolResponse(id, name, {
@@ -172,7 +168,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
         }
 
-        case "show_whiteboard": {
+        case "add_to_whiteboard": {
           const newItem: WhiteboardItem = {
             id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             contentType: args.content_type as WhiteboardItem["contentType"],
@@ -211,9 +207,36 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
         }
 
+        case "hide_whiteboard": {
+          setWhiteboardHideRequested(true);
+          client.sendToolResponse(id, name, {
+            hidden: true,
+            note: "Whiteboard panel closed. Items are preserved and will reappear when reopened.",
+          });
+          break;
+        }
+
+        case "open_whiteboard": {
+          setWhiteboardShowRequested(true);
+          client.sendToolResponse(id, name, {
+            opened: true,
+            itemCount: whiteboardRef.current.length,
+            note: whiteboardRef.current.length > 0
+              ? `Whiteboard panel opened with ${whiteboardRef.current.length} existing item(s).`
+              : "Whiteboard panel opened. It is currently empty.",
+          });
+          break;
+        }
+
         case "show_upload_ui": {
           showUploadButtonRef.current((args.message as string) || "Upload a document");
           client.sendToolResponse(id, name, { displayed: true });
+          break;
+        }
+
+        case "hide_upload_ui": {
+          hideUploadButtonRef.current();
+          client.sendToolResponse(id, name, { dismissed: true });
           break;
         }
 
@@ -535,6 +558,14 @@ export function useLiveSession(): UseLiveSessionReturn {
     setWhiteboard([]);
   }, []);
 
+  const clearWhiteboardHideRequest = useCallback(() => {
+    setWhiteboardHideRequested(false);
+  }, []);
+
+  const clearWhiteboardShowRequest = useCallback(() => {
+    setWhiteboardShowRequested(false);
+  }, []);
+
   // --- UI dismissals ---
   const dismissUploadUI = useCallback(() => hideUploadButtonRef.current(), []);
   const dismissCameraUI = useCallback(() => setShowCameraUI(false), []);
@@ -556,14 +587,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
 
-    // Tell the AI the upload has started — be VERY explicit it's not ready yet
+    // Tell the AI the upload has started — short structured tag only
     clientRef.current?.sendText(
-      `[SYSTEM: The student has started uploading a document called "${file.name}". ` +
-        `The document is currently being processed — this takes a while. It is NOT ready yet. ` +
-        `Do NOT say the document is ready, finished, or processed. Do NOT say you can read it yet. ` +
-        `Say something brief like "Great, I see your document! It'll take a moment to process — ` +
-        `we can keep chatting in the meantime." Then continue the conversation normally. ` +
-        `You will receive a separate INTERRUPT message when processing is actually complete.]`
+      `[UPLOAD_EVENT: STARTED] filename: "${file.name}"`
     );
 
     try {
@@ -597,13 +623,9 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setDocumentUploadStatus("done");
 
-      // HIGH PRIORITY: Send completion message that will interrupt the AI
+      // Structured completion tag
       clientRef.current?.sendText(
-        `[SYSTEM — HIGH PRIORITY INTERRUPT: Document "${result.title || result.fileName}" ` +
-          `has finished processing! ${result.chunkCount} sections are now searchable. ` +
-          `IMMEDIATELY acknowledge this to the student — interrupt whatever you were saying. ` +
-          `Say something natural and excited like "Oh, looks like I've finished reading through your document! ` +
-          `I'm ready to answer anything from it now." Then use search_knowledge_base when they ask questions about it.]`
+        `[UPLOAD_EVENT: COMPLETE] filename: "${result.title || result.fileName}", chunks: ${result.chunkCount}`
       );
 
       setTimeout(() => setDocumentUploadStatus(null), 3000);
@@ -613,9 +635,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       setDocumentUploadError(msg);
 
       clientRef.current?.sendText(
-        `[SYSTEM: Document upload failed with error: ${msg}. ` +
-          `Let the student know gently and offer to try again. ` +
-          `If they want to retry, call show_upload_ui to give them the button again.]`
+        `[UPLOAD_EVENT: FAILED] filename: "${file.name}", error: "${msg}"`
       );
     }
   }, []);
@@ -638,12 +658,16 @@ export function useLiveSession(): UseLiveSessionReturn {
     error,
     documentUploadStatus,
     documentUploadError,
+    whiteboardHideRequested,
+    whiteboardShowRequested,
     startSession,
     connectWithData,
     endSession,
     sendText,
     removeWhiteboardItem,
     clearWhiteboard,
+    clearWhiteboardHideRequest,
+    clearWhiteboardShowRequest,
     dismissUploadUI,
     dismissCameraUI,
     onImageCaptured,
