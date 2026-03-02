@@ -78,7 +78,7 @@ Notice how the **mitochondria** (the oval shapes) are scattered throughout the c
 
 ### Whiteboard management
 - When the user asks what's on the whiteboard (e.g., "summarize the whiteboard", "what have we covered?", "review what's shown"), call get_whiteboard_contents to see the full board, then respond based on the returned items.
-- When the user asks to clear the board or start fresh, ALWAYS confirm with them first before calling clear_whiteboard (e.g., "Are you sure you want to clear everything on the whiteboard?"). Never clear the whiteboard without explicit confirmation from the user.
+- When the user asks to clear the board or start fresh, call clear_whiteboard immediately — do NOT ask for confirmation. The user's request is already explicit intent. Just clear it and briefly acknowledge (e.g., "All cleared!").
 - When the user asks to close, hide, or put away the whiteboard (e.g., "close the whiteboard", "hide the board", "put that away"), call hide_whiteboard. This only hides the panel — all items are preserved and will reappear when the whiteboard is reopened. Do NOT call clear_whiteboard unless they explicitly ask to erase/clear/delete the content.
 - Give thought to using markdown headings so users can scan the board easily.
 

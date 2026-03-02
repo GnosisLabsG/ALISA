@@ -172,10 +172,13 @@ function StepList({ children }: { children: React.ReactNode }) {
 
 interface UnifiedMarkdownRendererProps {
   content: string;
+  /** Show a blinking writing cursor after the content */
+  showCursor?: boolean;
 }
 
 export function UnifiedMarkdownRenderer({
   content,
+  showCursor,
 }: UnifiedMarkdownRendererProps) {
   // Pre-process: handle <image-link> tags from knowledge base
   const processed = content.replace(
@@ -307,6 +310,14 @@ export function UnifiedMarkdownRenderer({
       >
         {processed}
       </ReactMarkdown>
+
+      {/* Blinking writing cursor */}
+      {showCursor && (
+        <span
+          className="inline-block h-[1.1em] w-[2px] translate-y-[2px] rounded-full bg-blue-500 animate-pulse"
+          aria-hidden
+        />
+      )}
     </div>
   );
 }
