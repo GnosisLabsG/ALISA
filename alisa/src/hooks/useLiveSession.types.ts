@@ -75,6 +75,7 @@ export interface LiveSessionActions {
   clearUploadStatus: () => void;
   clearWhiteboardHideRequest: () => void;
   clearWhiteboardShowRequest: () => void;
+  notifyWhiteboardState: (open: boolean) => void;
 }
 
 export type UseLiveSessionReturn = LiveSessionState & LiveSessionActions;

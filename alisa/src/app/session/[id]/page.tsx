@@ -60,34 +60,67 @@ export default function SessionPage() {
     session.connectWithData(data);
   }, [id, router, session]);
 
-  // --- Whiteboard visibility ---
+  // --- Derived ---
+  const isConnected =
+    session.status === "connected" || session.status === "reconnecting";
   const hasContent = session.whiteboard.length > 0;
   const whiteboardVisible = hasContent || manualWhiteboard;
 
+  // Auto-open mobile sheet when AI adds content
   useEffect(() => {
-    if (hasContent) setMobileWBOpen(true);
+    if (hasContent) {
+      setMobileWBOpen(true);
+      // Don't notify — AI already knows, it triggered the add
+    }
   }, [hasContent]);
+
+  // AI requested whiteboard hide
+  useEffect(() => {
+    if (session.whiteboardHideRequested) {
+      setManualWhiteboard(false);
+      setMobileWBOpen(false);
+      // Don't notify — AI triggered this itself
+      session.clearWhiteboardHideRequest();
+    }
+  }, [session.whiteboardHideRequested, session.clearWhiteboardHideRequest]);
+
+  // AI requested whiteboard open
+  useEffect(() => {
+    if (session.whiteboardShowRequested) {
+      setManualWhiteboard(true);
+      setMobileWBOpen(true);
+      // Don't notify — AI triggered this itself
+      session.clearWhiteboardShowRequest();
+    }
+  }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
+
+  // --- Whiteboard toggles (user-initiated → notify AI) ---
 
   const handleToggleWhiteboard = useCallback(() => {
     if (hasContent) {
       setManualWhiteboard(false);
       setMobileWBOpen(false);
+      if (isConnected) session.notifyWhiteboardState(false);
     } else {
-      setManualWhiteboard((v) => !v);
-      setMobileWBOpen((v) => !v);
+      const next = !manualWhiteboard;
+      setManualWhiteboard(next);
+      setMobileWBOpen(next);
+      if (isConnected) session.notifyWhiteboardState(next);
     }
-  }, [hasContent]);
+  }, [hasContent, manualWhiteboard, isConnected, session]);
 
   const handleCloseWhiteboard = useCallback(() => {
     setManualWhiteboard(false);
     setMobileWBOpen(false);
-  }, []);
+    if (isConnected) session.notifyWhiteboardState(false);
+  }, [isConnected, session]);
 
   const handleClearWhiteboard = useCallback(() => {
     session.clearWhiteboard();
     setManualWhiteboard(false);
     setMobileWBOpen(false);
-  }, [session]);
+    if (isConnected) session.notifyWhiteboardState(false);
+  }, [session, isConnected]);
 
   // --- End session ---
   const handleEnd = useCallback(() => {

@@ -173,6 +173,7 @@ export default function Page() {
   useEffect(() => {
     if (session.whiteboard.length > prevWbCount.current) {
       setWbOpen(true);
+      // Don't notify — AI already knows, it triggered the add
     }
     prevWbCount.current = session.whiteboard.length;
   }, [session.whiteboard.length]);
@@ -181,6 +182,7 @@ export default function Page() {
   useEffect(() => {
     if (session.whiteboardHideRequested) {
       setWbOpen(false);
+      // Don't notify — AI triggered this itself
       session.clearWhiteboardHideRequest();
     }
   }, [session.whiteboardHideRequested, session.clearWhiteboardHideRequest]);
@@ -189,9 +191,21 @@ export default function Page() {
   useEffect(() => {
     if (session.whiteboardShowRequested) {
       setWbOpen(true);
+      // Don't notify — AI triggered this itself
       session.clearWhiteboardShowRequest();
     }
   }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
+
+  // --- Wrapper: toggle whiteboard AND notify AI ---
+  const setWbOpenAndNotify = useCallback(
+    (open: boolean) => {
+      setWbOpen(open);
+      if (connected) {
+        session.notifyWhiteboardState(open);
+      }
+    },
+    [connected, session]
+  );
 
   // -----------------------------------------------
   // Landing handlers
@@ -378,8 +392,6 @@ export default function Page() {
     <div className="relative flex min-h-dvh items-center justify-center overflow-hidden">
       <VantaFog />
 
-      {/* (status badge removed — keep UI minimal) */}
-
       {/* ====== HEADING — fades out when leaving ====== */}
       <div
         className={cn(
@@ -456,7 +468,7 @@ export default function Page() {
 
             {/* Toggle whiteboard */}
             <button
-              onClick={() => setWbOpen((v) => !v)}
+              onClick={() => setWbOpenAndNotify(!wbOpen)}
               className={cn(
                 "flex h-11 w-11 items-center justify-center rounded-full border transition-all",
                 wbOpen
@@ -518,7 +530,7 @@ export default function Page() {
           items={session.whiteboard}
           onRemoveItem={session.removeWhiteboardItem}
           onClear={session.clearWhiteboard}
-          onClose={() => setWbOpen(false)}
+          onClose={() => setWbOpenAndNotify(false)}
         />
       )}
 
@@ -528,7 +540,7 @@ export default function Page() {
           aiState={session.aiState}
           micLevel={session.micLevel}
           onEnd={handleEnd}
-          onCloseWhiteboard={() => setWbOpen(false)}
+          onCloseWhiteboard={() => setWbOpenAndNotify(false)}
           showUploadButton={session.showUploadUI}
           uploadDisabled={isUploadBusy}
           onFileSelected={handleSessionFile}
@@ -606,8 +618,6 @@ export default function Page() {
           </div>
         </div>
       )}
-
-      {/* (Session ended overlay removed — smooth reverse animation instead) */}
 
       {/* ====== MIC BLOCKED DIALOG ====== */}
       <MicBlockedDialog

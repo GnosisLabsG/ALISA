@@ -65,6 +65,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const statusRef = useRef<LiveSessionState["status"]>("idle");
   const whiteboardRef = useRef<WhiteboardItem[]>([]);
   const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const whiteboardOpenRef = useRef(false);
 
   // Reconnection state
   const reconnectAttemptRef = useRef(0);
@@ -178,6 +179,8 @@ export function useLiveSession(): UseLiveSessionReturn {
           };
 
           setWhiteboard((prev) => [...prev, newItem]);
+          // Panel auto-opens when content is added
+          whiteboardOpenRef.current = true;
 
           const currentCount = whiteboardRef.current.length + 1;
           client.sendToolResponse(id, name, {
@@ -192,6 +195,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           const serialized = serializeWhiteboard(whiteboardRef.current);
           client.sendToolResponse(id, name, {
             totalItems: whiteboardRef.current.length,
+            panelOpen: whiteboardOpenRef.current,
             contents: serialized,
           });
           break;
@@ -208,6 +212,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "hide_whiteboard": {
+          whiteboardOpenRef.current = false;
           setWhiteboardHideRequested(true);
           client.sendToolResponse(id, name, {
             hidden: true,
@@ -217,6 +222,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "open_whiteboard": {
+          whiteboardOpenRef.current = true;
           setWhiteboardShowRequested(true);
           client.sendToolResponse(id, name, {
             opened: true,
@@ -566,6 +572,19 @@ export function useLiveSession(): UseLiveSessionReturn {
     setWhiteboardShowRequested(false);
   }, []);
 
+  // --- Notify AI when user manually toggles whiteboard panel ---
+  const notifyWhiteboardState = useCallback((open: boolean) => {
+    whiteboardOpenRef.current = open;
+    // Only notify if we have an active connection
+    if (clientRef.current && statusRef.current === "connected") {
+      clientRef.current.sendText(
+        open
+          ? "[WHITEBOARD_STATE: OPENED] The student manually opened the whiteboard panel."
+          : "[WHITEBOARD_STATE: CLOSED] The student manually closed the whiteboard panel."
+      );
+    }
+  }, []);
+
   // --- UI dismissals ---
   const dismissUploadUI = useCallback(() => hideUploadButtonRef.current(), []);
   const dismissCameraUI = useCallback(() => setShowCameraUI(false), []);
@@ -667,6 +686,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     clearWhiteboard,
     clearWhiteboardHideRequest,
     clearWhiteboardShowRequest,
+    notifyWhiteboardState,
     dismissUploadUI,
     dismissCameraUI,
     onImageCaptured,
