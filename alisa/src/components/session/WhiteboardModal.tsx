@@ -15,6 +15,8 @@ interface WhiteboardModalProps {
   onRemoveItem: (id: string) => void;
   onClear: () => void;
   onClose: () => void;
+  onInputChange?: (itemId: string, inputId: string, value: string) => void;
+  onEditContent?: (itemId: string, newContent: string) => void;
 }
 
 export function WhiteboardModal({
@@ -22,6 +24,8 @@ export function WhiteboardModal({
   onRemoveItem,
   onClear,
   onClose,
+  onInputChange,
+  onEditContent,
 }: WhiteboardModalProps) {
   const title =
     items.length > 0 ? `Whiteboard (${items.length})` : "Whiteboard";
@@ -63,7 +67,12 @@ export function WhiteboardModal({
 
         {/* Body */}
         <div className="flex-1 overflow-auto p-6 bg-white">
-          <Whiteboard items={items} onRemoveItem={onRemoveItem} />
+          <Whiteboard
+            items={items}
+            onRemoveItem={onRemoveItem}
+            onInputChange={onInputChange}
+            onEditContent={onEditContent}
+          />
         </div>
       </div>
     </div>

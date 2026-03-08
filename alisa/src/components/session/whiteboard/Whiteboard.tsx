@@ -1,24 +1,16 @@
 // src/components/session/whiteboard/Whiteboard.tsx
 //
 // Flowing whiteboard that renders content like a notebook page.
-// Each AI addition is a "section" that appends naturally —
-// no cards, no type badges, just written content.
-//
-// The newest item streams in with a typing animation.
-// Previous items are rendered statically.
-//
-// Supports both new unified markdown items and legacy typed items
-// for backward compatibility.
+// Supports typing animation, interactive inputs, and user editing.
 
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { X, Pencil, Check, RotateCcw } from "lucide-react";
 import type { WhiteboardItem } from "@/hooks/useLiveSession.types";
 import { useTypingAnimation } from "@/hooks/useTypingAnimation";
 import { UnifiedMarkdownRenderer } from "./UnifiedMarkdownRenderer";
 
-// Legacy renderers — kept for backward compat with old contentType items
 import { LatexRenderer } from "./LatexRenderer";
 import { ImageRenderer } from "./ImageRenderer";
 import { TableRenderer } from "./TableRenderer";
@@ -30,9 +22,11 @@ import { cn } from "@/lib/utils";
 interface WhiteboardProps {
   items: WhiteboardItem[];
   onRemoveItem?: (id: string) => void;
+  onInputChange?: (itemId: string, inputId: string, value: string) => void;
+  /** Called when user saves an edit to a section's raw content */
+  onEditContent?: (itemId: string, newContent: string) => void;
 }
 
-// Legacy renderer dispatch — only used for old-format items
 function LegacyItemRenderer({ item }: { item: WhiteboardItem }) {
   switch (item.contentType) {
     case "latex":
@@ -56,19 +50,127 @@ function isUnifiedItem(item: WhiteboardItem): boolean {
   return item.contentType === "markdown";
 }
 
+/** Items with input zones skip typing animation — users need to interact immediately */
+function hasInputZones(item: WhiteboardItem): boolean {
+  return item.contentType === "markdown" && /\{\{input:[^}]+\}\}/.test(item.content);
+}
+
 // -----------------------------------------------
-// Streaming section — applies typing animation
-// to a single whiteboard item
+// Inline edit overlay
+// -----------------------------------------------
+
+function EditOverlay({
+  content,
+  onSave,
+  onCancel,
+}: {
+  content: string;
+  onSave: (newContent: string) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState(content);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const hasChanges = draft !== content;
+
+  // Auto-focus and auto-resize
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    el.style.height = "auto";
+    el.style.height = `${Math.max(el.scrollHeight, 120)}px`;
+  }, []);
+
+  // Auto-resize on typing
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(el.scrollHeight, 120)}px`;
+  }, [draft]);
+
+  // Keyboard shortcuts
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && hasChanges) {
+        e.preventDefault();
+        onSave(draft);
+      }
+    },
+    [draft, hasChanges, onSave, onCancel]
+  );
+
+  return (
+    <div className="animate-in fade-in duration-200 rounded-xl border-2 border-blue-300 bg-white shadow-lg dark:border-blue-500/50 dark:bg-zinc-900">
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-2 dark:border-zinc-800">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+          Editing section
+        </span>
+        <span className="text-[10px] text-zinc-400">
+          {navigator.platform.includes("Mac") ? "⌘" : "Ctrl"}+Enter to save · Esc to cancel
+        </span>
+      </div>
+
+      {/* Textarea */}
+      <textarea
+        ref={textareaRef}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={handleKeyDown}
+        className="w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-relaxed text-zinc-700 outline-none dark:text-zinc-300"
+        spellCheck={false}
+      />
+
+      {/* Actions */}
+      <div className="flex items-center justify-between border-t border-zinc-100 px-4 py-2 dark:border-zinc-800">
+        <button
+          onClick={() => setDraft(content)}
+          disabled={!hasChanges}
+          className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600 disabled:opacity-30 disabled:cursor-not-allowed dark:hover:bg-zinc-800"
+        >
+          <RotateCcw className="h-3 w-3" />
+          Reset
+        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={onCancel}
+            className="rounded-lg px-3 py-1.5 text-xs text-zinc-500 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={() => onSave(draft)}
+            disabled={!hasChanges}
+            className="flex items-center gap-1 rounded-lg bg-blue-500 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Check className="h-3 w-3" />
+            Save
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// -----------------------------------------------
+// Streaming section — typing animation
 // -----------------------------------------------
 
 function StreamingSection({
   item,
   onComplete,
   scrollAnchorRef,
+  onInputChange,
 }: {
   item: WhiteboardItem;
   onComplete: () => void;
   scrollAnchorRef: React.RefObject<HTMLDivElement | null>;
+  onInputChange?: (inputId: string, value: string) => void;
 }) {
   const { displayed, isAnimating } = useTypingAnimation(item.content, {
     speed: 6,
@@ -84,11 +186,9 @@ function StreamingSection({
     }
   }, [isAnimating, onComplete]);
 
-  // Auto-scroll as content streams in
   const prevLenRef = useRef(0);
   useEffect(() => {
     if (displayed.length > prevLenRef.current && isAnimating) {
-      // Scroll every ~200 chars to avoid excessive calls
       if (displayed.length - prevLenRef.current > 200 || !isAnimating) {
         scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth" });
         prevLenRef.current = displayed.length;
@@ -97,17 +197,36 @@ function StreamingSection({
   }, [displayed.length, isAnimating, scrollAnchorRef]);
 
   return (
-    <UnifiedMarkdownRenderer content={displayed} showCursor={isAnimating} />
+    <UnifiedMarkdownRenderer
+      content={displayed}
+      showCursor={isAnimating}
+      inputs={item.inputs}
+      locked={item.locked}
+      onInputChange={onInputChange}
+    />
   );
 }
 
 // -----------------------------------------------
-// Static section — renders fully, no animation
+// Static section
 // -----------------------------------------------
 
-function StaticSection({ item }: { item: WhiteboardItem }) {
+function StaticSection({
+  item,
+  onInputChange,
+}: {
+  item: WhiteboardItem;
+  onInputChange?: (inputId: string, value: string) => void;
+}) {
   if (isUnifiedItem(item)) {
-    return <UnifiedMarkdownRenderer content={item.content} />;
+    return (
+      <UnifiedMarkdownRenderer
+        content={item.content}
+        inputs={item.inputs}
+        locked={item.locked}
+        onInputChange={onInputChange}
+      />
+    );
   }
   return <LegacyItemRenderer item={item} />;
 }
@@ -116,20 +235,22 @@ function StaticSection({ item }: { item: WhiteboardItem }) {
 // Main Whiteboard
 // -----------------------------------------------
 
-export function Whiteboard({ items, onRemoveItem }: WhiteboardProps) {
+export function Whiteboard({
+  items,
+  onRemoveItem,
+  onInputChange,
+  onEditContent,
+}: WhiteboardProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  // Track which item IDs have completed their animation.
-  // Items in this set render statically.
   const [completedIds, setCompletedIds] = useState<Set<string>>(new Set());
   const completedIdsRef = useRef(completedIds);
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   useEffect(() => {
     completedIdsRef.current = completedIds;
   }, [completedIds]);
 
-  // When items change, mark any removed items as no longer tracked
-  // and keep completed set clean
   useEffect(() => {
     const currentIds = new Set(items.map((i) => i.id));
     setCompletedIds((prev) => {
@@ -139,9 +260,12 @@ export function Whiteboard({ items, onRemoveItem }: WhiteboardProps) {
       }
       return next;
     });
-  }, [items]);
+    // Close edit overlay if the item was removed
+    if (editingId && !currentIds.has(editingId)) {
+      setEditingId(null);
+    }
+  }, [items, editingId]);
 
-  // Auto-scroll to latest section
   useEffect(() => {
     if (items.length > 0) {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -151,6 +275,14 @@ export function Whiteboard({ items, onRemoveItem }: WhiteboardProps) {
   const handleAnimationComplete = useCallback((id: string) => {
     setCompletedIds((prev) => new Set(prev).add(id));
   }, []);
+
+  const handleSaveEdit = useCallback(
+    (itemId: string, newContent: string) => {
+      onEditContent?.(itemId, newContent);
+      setEditingId(null);
+    },
+    [onEditContent]
+  );
 
   if (items.length === 0) {
     return (
@@ -162,21 +294,28 @@ export function Whiteboard({ items, onRemoveItem }: WhiteboardProps) {
     );
   }
 
-  // Determine which item should animate:
-  // The LAST unified item that hasn't completed animation yet.
   const lastItem = items[items.length - 1];
   const lastShouldAnimate =
-    isUnifiedItem(lastItem) && !completedIds.has(lastItem.id);
+    isUnifiedItem(lastItem) &&
+    !completedIds.has(lastItem.id) &&
+    !hasInputZones(lastItem);
 
   return (
     <div className="whiteboard-surface space-y-0">
       {items.map((item, i) => {
         const isLast = i === items.length - 1;
         const shouldAnimate = isLast && lastShouldAnimate;
+        const isEditing = editingId === item.id;
+        const hasEdits = (item.userEdits?.length ?? 0) > 0;
+        const canEdit = isUnifiedItem(item) && onEditContent && !shouldAnimate;
+
+        const handleItemInputChange = onInputChange
+          ? (inputId: string, value: string) => onInputChange(item.id, inputId, value)
+          : undefined;
 
         return (
           <div key={item.id} className="group relative">
-            {/* Subtle section divider (not before first item) */}
+            {/* Section divider */}
             {i > 0 && (
               <div className="my-6 flex items-center gap-4 px-1">
                 <div className="h-px flex-1 bg-zinc-200/60 dark:bg-zinc-700/40" />
@@ -185,41 +324,93 @@ export function Whiteboard({ items, onRemoveItem }: WhiteboardProps) {
               </div>
             )}
 
-            {/* Remove button — appears on hover */}
-            {onRemoveItem && (
-              <button
-                onClick={() => onRemoveItem(item.id)}
+            {/* Action buttons — top-right, appear on hover */}
+            {!isEditing && (
+              <div
                 className={cn(
-                  "absolute -right-2 -top-2 z-10 rounded-full p-1",
-                  "bg-white shadow-sm border border-zinc-200",
-                  "text-zinc-300 opacity-0 transition-all",
-                  "hover:bg-zinc-50 hover:text-zinc-500",
-                  "group-hover:opacity-100",
-                  "dark:bg-zinc-800 dark:border-zinc-700 dark:text-zinc-600 dark:hover:bg-zinc-700 dark:hover:text-zinc-400"
+                  "absolute -top-2 right-0 z-10 flex items-center gap-1",
+                  "opacity-0 transition-opacity group-hover:opacity-100"
                 )}
-                title="Remove section"
               >
-                <X className="h-3 w-3" />
-              </button>
+                {/* Edited badge */}
+                {hasEdits && (
+                  <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-600 dark:bg-amber-500/20 dark:text-amber-400">
+                    edited
+                  </span>
+                )}
+
+                {/* Edit button */}
+                {canEdit && (
+                  <button
+                    onClick={() => setEditingId(item.id)}
+                    className={cn(
+                      "rounded-full p-1",
+                      "bg-white shadow-sm border border-zinc-200",
+                      "text-zinc-300 transition-all",
+                      "hover:bg-zinc-50 hover:text-blue-500",
+                      "dark:bg-zinc-800 dark:border-zinc-700 dark:text-zinc-600 dark:hover:text-blue-400"
+                    )}
+                    title="Edit section"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                )}
+
+                {/* Remove button */}
+                {onRemoveItem && (
+                  <button
+                    onClick={() => onRemoveItem(item.id)}
+                    className={cn(
+                      "rounded-full p-1",
+                      "bg-white shadow-sm border border-zinc-200",
+                      "text-zinc-300 transition-all",
+                      "hover:bg-zinc-50 hover:text-zinc-500",
+                      "dark:bg-zinc-800 dark:border-zinc-700 dark:text-zinc-600 dark:hover:bg-zinc-700 dark:hover:text-zinc-400"
+                    )}
+                    title="Remove section"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             )}
 
-            {/* Content */}
+            {/* Content or edit overlay */}
             <div className="relative">
-              {shouldAnimate ? (
+              {isEditing ? (
+                <EditOverlay
+                  content={item.content}
+                  onSave={(newContent) => handleSaveEdit(item.id, newContent)}
+                  onCancel={() => setEditingId(null)}
+                />
+              ) : shouldAnimate ? (
                 <StreamingSection
                   item={item}
                   onComplete={() => handleAnimationComplete(item.id)}
                   scrollAnchorRef={bottomRef}
+                  onInputChange={handleItemInputChange}
                 />
               ) : (
-                <StaticSection item={item} />
+                <StaticSection
+                  item={item}
+                  onInputChange={handleItemInputChange}
+                />
               )}
             </div>
+
+            {/* Persistent "edited" indicator below content (always visible, not just on hover) */}
+            {hasEdits && !isEditing && (
+              <div className="mt-1.5 flex items-center gap-1 pl-1">
+                <Pencil className="h-2.5 w-2.5 text-amber-400/60" />
+                <span className="text-[10px] text-amber-400/60">
+                  Edited by you
+                </span>
+              </div>
+            )}
           </div>
         );
       })}
 
-      {/* Scroll anchor */}
       <div ref={bottomRef} className="h-1" />
     </div>
   );

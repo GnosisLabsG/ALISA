@@ -70,7 +70,6 @@ export default function SessionPage() {
   useEffect(() => {
     if (hasContent) {
       setMobileWBOpen(true);
-      // Don't notify — AI already knows, it triggered the add
     }
   }, [hasContent]);
 
@@ -79,7 +78,6 @@ export default function SessionPage() {
     if (session.whiteboardHideRequested) {
       setManualWhiteboard(false);
       setMobileWBOpen(false);
-      // Don't notify — AI triggered this itself
       session.clearWhiteboardHideRequest();
     }
   }, [session.whiteboardHideRequested, session.clearWhiteboardHideRequest]);
@@ -89,7 +87,6 @@ export default function SessionPage() {
     if (session.whiteboardShowRequested) {
       setManualWhiteboard(true);
       setMobileWBOpen(true);
-      // Don't notify — AI triggered this itself
       session.clearWhiteboardShowRequest();
     }
   }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
@@ -196,7 +193,7 @@ export default function SessionPage() {
               onToggleWhiteboard={handleToggleWhiteboard}
             />
 
-            {/* Inline upload button — appears when AI triggers show_upload_ui */}
+            {/* Inline upload button */}
             <InlineUploadButton
               visible={session.showUploadUI}
               message={session.uploadUIMessage}
@@ -240,6 +237,8 @@ export default function SessionPage() {
               <Whiteboard
                 items={session.whiteboard}
                 onRemoveItem={session.removeWhiteboardItem}
+                onInputChange={session.updateWhiteboardInput}
+                onEditContent={session.editWhiteboardContent}
               />
             </div>
           </div>
@@ -280,6 +279,8 @@ export default function SessionPage() {
                 <Whiteboard
                   items={session.whiteboard}
                   onRemoveItem={session.removeWhiteboardItem}
+                  onInputChange={session.updateWhiteboardInput}
+                  onEditContent={session.editWhiteboardContent}
                 />
               </div>
             </div>
@@ -287,7 +288,7 @@ export default function SessionPage() {
         )}
       </div>
 
-      {/* Camera UI overlay — kept as blocking since it requires user focus */}
+      {/* Camera UI overlay */}
       {session.showCameraUI && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
           <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-zinc-900">
@@ -336,7 +337,7 @@ export default function SessionPage() {
   );
 }
 
-// --- Inline upload button (non-blocking, animated) ---
+// --- Inline upload button ---
 
 function InlineUploadButton({
   visible,

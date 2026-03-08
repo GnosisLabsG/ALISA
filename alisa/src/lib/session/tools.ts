@@ -60,12 +60,67 @@ export const SESSION_TOOLS: Tool[] = [
         },
       },
       {
+        name: "edit_whiteboard_item",
+        description:
+          "Edit content within a specific whiteboard section using find-and-replace. " +
+          "Use this to fix typos, update values, change wording, or remove specific " +
+          "text (by replacing with empty string). Works on any part of the section's " +
+          "markdown content including text, LaTeX, code, etc.\n\n" +
+          "To remove text: set newText to an empty string.\n" +
+          "To change a word: set oldText to the word and newText to the replacement.\n" +
+          "To update an equation: match the exact LaTeX string and replace it.\n\n" +
+          "The oldText must match EXACTLY (case-sensitive, including whitespace). " +
+          "Use get_whiteboard_contents to see exact current content if unsure.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description:
+                "The ID of the whiteboard item to edit (from add_to_whiteboard response or get_whiteboard_contents).",
+            },
+            oldText: {
+              type: "STRING",
+              description:
+                "The exact text to find in the section's content. Must match exactly.",
+            },
+            newText: {
+              type: "STRING",
+              description:
+                "The replacement text. Use empty string to delete the matched text.",
+            },
+          },
+          required: ["itemId", "oldText", "newText"],
+        },
+      },
+      {
+        name: "remove_whiteboard_item",
+        description:
+          "Remove an entire section from the whiteboard by its ID. " +
+          "Use this when a section is no longer needed, the student asks to " +
+          "remove something specific, or you want to replace a section entirely " +
+          "(remove then add new). Use get_whiteboard_contents to find item IDs.\n\n" +
+          "For removing just part of a section, use edit_whiteboard_item instead.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description:
+                "The ID of the whiteboard item to remove.",
+            },
+          },
+          required: ["itemId"],
+        },
+      },
+      {
         name: "get_whiteboard_contents",
         description:
           "Retrieve all items currently displayed on the whiteboard. " +
           "Use this when the student asks about what's on the whiteboard, " +
           "wants a summary of everything shown, or references previous visual content. " +
-          "Returns a text representation of all whiteboard items.",
+          "Returns a text representation of all whiteboard items including their IDs " +
+          "(needed for edit_whiteboard_item and remove_whiteboard_item).",
         parameters: {
           type: "OBJECT",
           properties: {},
@@ -108,6 +163,97 @@ export const SESSION_TOOLS: Tool[] = [
           type: "OBJECT",
           properties: {},
           required: [],
+        },
+      },
+      {
+        name: "get_user_inputs",
+        description:
+          "Read all input values that the student has typed into a whiteboard section's " +
+          "input zones ({{input:id:placeholder}} fields). Use this to check the student's " +
+          "answers before grading or giving feedback.\n\n" +
+          "Returns a map of { inputId: value } for all input zones in the section, " +
+          "plus whether the inputs are currently locked.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description: "The ID of the whiteboard item containing the input zones.",
+            },
+          },
+          required: ["itemId"],
+        },
+      },
+      {
+        name: "lock_inputs",
+        description:
+          "Lock all input zones in a whiteboard section, making them read-only. " +
+          "The student's typed answers become static text that can no longer be edited. " +
+          "Use this after the student says they're done answering, before you grade their work.\n\n" +
+          "Always call get_user_inputs BEFORE lock_inputs so you can read and evaluate " +
+          "the answers. Once locked, the inputs show the student's final answers permanently.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description: "The ID of the whiteboard item whose inputs should be locked.",
+            },
+          },
+          required: ["itemId"],
+        },
+      },
+      {
+        name: "unlock_inputs",
+        description:
+          "Unlock all input zones in a whiteboard section, making them editable again. " +
+          "Use this when the student asks to change their answer, try again, or redo " +
+          "an exercise after it was previously locked.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description: "The ID of the whiteboard item whose inputs should be unlocked.",
+            },
+          },
+          required: ["itemId"],
+        },
+      },
+      {
+        name: "highlight_whiteboard",
+        description:
+          "Highlight or color specific text within a whiteboard section. " +
+          "Wraps the target text with visual styling that persists on the board.\n\n" +
+          "Available styles:\n" +
+          "- 'highlight' — yellow background highlight (like a highlighter pen)\n" +
+          "- 'red' — red text color (for errors, corrections, wrong answers)\n" +
+          "- 'green' — green text color (for correct answers, positive feedback)\n" +
+          "- 'blue' — blue text color (for emphasis, key terms)\n" +
+          "- 'underline' — underlined text (for emphasis)\n\n" +
+          "The targetText must match EXACTLY. Use get_whiteboard_contents if unsure of exact text.\n" +
+          "You can also write highlight/color markup directly in add_to_whiteboard content:\n" +
+          "- ==text== for yellow highlight\n" +
+          "- <span style=\"color:red\">text</span> for colored text\n" +
+          "- <u>text</u> for underline",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description: "The ID of the whiteboard item containing the text to highlight.",
+            },
+            targetText: {
+              type: "STRING",
+              description: "The exact text to highlight. Must match exactly (case-sensitive).",
+            },
+            style: {
+              type: "STRING",
+              description: "The visual style to apply.",
+              enum: ["highlight", "red", "green", "blue", "underline"],
+            },
+          },
+          required: ["itemId", "targetText", "style"],
         },
       },
       {

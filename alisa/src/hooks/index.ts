@@ -7,6 +7,7 @@ export type {
   AISpeakingState,
   DocumentUploadStatus,
   WhiteboardItem,
+  WhiteboardUserEdit,
   SessionConfig,
   DocumentUploadResult,
   LiveSessionState,

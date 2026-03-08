@@ -173,25 +173,22 @@ export default function Page() {
   useEffect(() => {
     if (session.whiteboard.length > prevWbCount.current) {
       setWbOpen(true);
-      // Don't notify — AI already knows, it triggered the add
     }
     prevWbCount.current = session.whiteboard.length;
   }, [session.whiteboard.length]);
 
-  // AI requested whiteboard hide → close panel and clear the flag
+  // AI requested whiteboard hide
   useEffect(() => {
     if (session.whiteboardHideRequested) {
       setWbOpen(false);
-      // Don't notify — AI triggered this itself
       session.clearWhiteboardHideRequest();
     }
   }, [session.whiteboardHideRequested, session.clearWhiteboardHideRequest]);
 
-  // AI requested whiteboard open → open panel and clear the flag
+  // AI requested whiteboard open
   useEffect(() => {
     if (session.whiteboardShowRequested) {
       setWbOpen(true);
-      // Don't notify — AI triggered this itself
       session.clearWhiteboardShowRequest();
     }
   }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
@@ -329,7 +326,6 @@ export default function Page() {
   const handleEnd = useCallback(() => {
     session.endSession();
     setWbOpen(false);
-    // Small delay so the orb crossfade feels intentional
     setTimeout(() => {
       setLeaving(false);
       wasConnectedRef.current = false;
@@ -416,9 +412,7 @@ export default function Page() {
           wbOpen && connected && "opacity-0 pointer-events-none"
         )}
       >
-        {/* Grid overlap: both occupy same cell for smooth crossfade */}
         <div className="grid place-items-center [&>*]:col-start-1 [&>*]:row-start-1">
-          {/* StartButton — hides when connected */}
           <div
             className={cn(
               "transition-all duration-500",
@@ -432,7 +426,6 @@ export default function Page() {
             />
           </div>
 
-          {/* VoiceOrb — shows when connected */}
           <div
             className={cn(
               "transition-all duration-500",
@@ -457,7 +450,6 @@ export default function Page() {
           )}
         >
           <div className="flex items-center gap-3">
-            {/* End session */}
             <button
               onClick={handleEnd}
               className="flex h-14 w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-all hover:bg-red-600 active:scale-95"
@@ -466,7 +458,6 @@ export default function Page() {
               <PhoneOff className="h-5 w-5" />
             </button>
 
-            {/* Toggle whiteboard */}
             <button
               onClick={() => setWbOpenAndNotify(!wbOpen)}
               className={cn(
@@ -485,7 +476,6 @@ export default function Page() {
             </button>
           </div>
 
-          {/* Inline upload button (AI-triggered) */}
           <InlineUploadButton
             visible={session.showUploadUI}
             message={session.uploadUIMessage}
@@ -531,6 +521,8 @@ export default function Page() {
           onRemoveItem={session.removeWhiteboardItem}
           onClear={session.clearWhiteboard}
           onClose={() => setWbOpenAndNotify(false)}
+          onInputChange={session.updateWhiteboardInput}
+          onEditContent={session.editWhiteboardContent}
         />
       )}
 

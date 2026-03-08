@@ -20,20 +20,43 @@ import {
   RECONNECT_CODES,
 } from "@/lib/constants";
 
-// --- Whiteboard serializer for get_whiteboard_contents ---
+// --- Whiteboard serializer ---
+// Includes item IDs for edit/remove, and input values when present
 
 function serializeWhiteboard(items: WhiteboardItem[]): string {
   if (items.length === 0) return "The whiteboard is empty.";
 
   return items
     .map((item, i) => {
-      const label = `Item ${i + 1} (${item.contentType})`;
+      const label = `Section ${i + 1}`;
+      const id = `[id: ${item.id}]`;
       const title = item.title ? ` — "${item.title}"` : "";
-      const body =
-        item.contentType === "image"
-          ? `[Image: ${item.content}]`
-          : item.content;
-      return `${label}${title}:\n${body}`;
+
+      let body: string;
+      if (item.contentType === "image") {
+        body = `[Image: ${item.content}]`;
+      } else {
+        body = item.content;
+      }
+
+      // Append input values if any exist
+      const inputs = item.inputs;
+      if (inputs && Object.keys(inputs).length > 0) {
+        const locked = item.locked ? " (LOCKED)" : " (editable)";
+        const inputLines = Object.entries(inputs)
+          .map(([inputId, value]) =>
+            `  - Input "${inputId}": "${value || "(empty)"}"`
+          )
+          .join("\n");
+        body += `\n\n[Student inputs${locked}:\n${inputLines}\n]`;
+      }
+
+      // Note if user has edited this section
+      if (item.userEdits && item.userEdits.length > 0) {
+        body += `\n\n[Edited by student ${item.userEdits.length} time(s)]`;
+      }
+
+      return `${label} ${id}${title}:\n${body}`;
     })
     .join("\n\n---\n\n");
 }
@@ -98,7 +121,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     };
   }, []);
 
-  // --- Upload UI helpers via refs (safe to call from stale closures) ---
+  // --- Upload UI helpers ---
 
   const showUploadButtonRef = useRef((message: string) => {
     if (uploadDismissTimerRef.current) clearTimeout(uploadDismissTimerRef.current);
@@ -172,14 +195,11 @@ export function useLiveSession(): UseLiveSessionReturn {
             id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             contentType: "markdown",
             content: args.content as string,
-            // title kept for backward compat — AI now writes headings
-            // directly in the markdown content instead
             title: args.title as string | undefined,
             addedAt: Date.now(),
           };
 
           setWhiteboard((prev) => [...prev, newItem]);
-          // Panel auto-opens when content is added
           whiteboardOpenRef.current = true;
 
           const currentCount = whiteboardRef.current.length + 1;
@@ -187,6 +207,269 @@ export function useLiveSession(): UseLiveSessionReturn {
             displayed: true,
             itemId: newItem.id,
             totalItems: currentCount,
+          });
+          break;
+        }
+
+        // -----------------------------------------------
+        // Phase 1: Edit a whiteboard item (find-and-replace)
+        // -----------------------------------------------
+        case "edit_whiteboard_item": {
+          const itemId = args.itemId as string;
+          const oldText = args.oldText as string;
+          const newText = args.newText as string;
+
+          const items = whiteboardRef.current;
+          const target = items.find((item) => item.id === itemId);
+
+          if (!target) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+            });
+            break;
+          }
+
+          if (!target.content.includes(oldText)) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Text not found in item "${itemId}". The oldText must match exactly (case-sensitive). Use get_whiteboard_contents to see the exact content.`,
+            });
+            break;
+          }
+
+          const updatedContent = target.content.replace(oldText, newText);
+
+          setWhiteboard((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? { ...item, content: updatedContent }
+                : item
+            )
+          );
+
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            note: newText === ""
+              ? `Removed "${oldText.slice(0, 50)}${oldText.length > 50 ? "..." : ""}" from the section.`
+              : `Replaced text in section. The whiteboard has been updated.`,
+          });
+          break;
+        }
+
+        // -----------------------------------------------
+        // Phase 1: Remove an entire whiteboard item
+        // -----------------------------------------------
+        case "remove_whiteboard_item": {
+          const itemId = args.itemId as string;
+          const items = whiteboardRef.current;
+          const target = items.find((item) => item.id === itemId);
+
+          if (!target) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+            });
+            break;
+          }
+
+          setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
+
+          const remaining = whiteboardRef.current.length - 1;
+          client.sendToolResponse(id, name, {
+            success: true,
+            removedItemId: itemId,
+            remainingItems: remaining,
+          });
+          break;
+        }
+
+        // -----------------------------------------------
+        // Phase 2: Highlight / color text
+        // -----------------------------------------------
+        case "highlight_whiteboard": {
+          const itemId = args.itemId as string;
+          const targetText = args.targetText as string;
+          const style = args.style as string;
+
+          const items = whiteboardRef.current;
+          const target = items.find((item) => item.id === itemId);
+
+          if (!target) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+            });
+            break;
+          }
+
+          if (!target.content.includes(targetText)) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Text not found in item "${itemId}". The targetText must match exactly.`,
+            });
+            break;
+          }
+
+          let wrapped: string;
+          switch (style) {
+            case "highlight":
+              wrapped = `==${targetText}==`;
+              break;
+            case "red":
+              wrapped = `<span style="color:#ef4444">${targetText}</span>`;
+              break;
+            case "green":
+              wrapped = `<span style="color:#22c55e">${targetText}</span>`;
+              break;
+            case "blue":
+              wrapped = `<span style="color:#3b82f6">${targetText}</span>`;
+              break;
+            case "underline":
+              wrapped = `<u>${targetText}</u>`;
+              break;
+            default:
+              wrapped = `==${targetText}==`;
+          }
+
+          const updatedContent = target.content.replace(targetText, wrapped);
+
+          setWhiteboard((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? { ...item, content: updatedContent }
+                : item
+            )
+          );
+
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            style,
+            note: `Applied "${style}" styling to the target text.`,
+          });
+          break;
+        }
+
+        // -----------------------------------------------
+        // Phase 3: Get user inputs from a whiteboard item
+        // -----------------------------------------------
+        case "get_user_inputs": {
+          const itemId = args.itemId as string;
+          const items = whiteboardRef.current;
+          const target = items.find((item) => item.id === itemId);
+
+          if (!target) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+            });
+            break;
+          }
+
+          const inputs = target.inputs || {};
+          const inputCount = Object.keys(inputs).length;
+          const filledCount = Object.values(inputs).filter((v) => v.trim().length > 0).length;
+
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            locked: target.locked || false,
+            inputs,
+            inputCount,
+            filledCount,
+            note: inputCount === 0
+              ? "This section has no input zones."
+              : `${filledCount}/${inputCount} inputs filled.`,
+          });
+          break;
+        }
+
+        // -----------------------------------------------
+        // Phase 3: Lock inputs in a whiteboard item
+        // -----------------------------------------------
+        case "lock_inputs": {
+          const itemId = args.itemId as string;
+          const items = whiteboardRef.current;
+          const target = items.find((item) => item.id === itemId);
+
+          if (!target) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+            });
+            break;
+          }
+
+          if (target.locked) {
+            client.sendToolResponse(id, name, {
+              success: true,
+              itemId,
+              note: "Inputs were already locked.",
+              inputs: target.inputs || {},
+            });
+            break;
+          }
+
+          setWhiteboard((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? { ...item, locked: true }
+                : item
+            )
+          );
+
+          const inputs = target.inputs || {};
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            locked: true,
+            inputs,
+            note: "All input zones are now locked. The student can no longer edit their answers.",
+          });
+          break;
+        }
+
+        // -----------------------------------------------
+        // Phase 3: Unlock inputs in a whiteboard item
+        // -----------------------------------------------
+        case "unlock_inputs": {
+          const itemId = args.itemId as string;
+          const items = whiteboardRef.current;
+          const target = items.find((item) => item.id === itemId);
+
+          if (!target) {
+            client.sendToolResponse(id, name, {
+              success: false,
+              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+            });
+            break;
+          }
+
+          if (!target.locked) {
+            client.sendToolResponse(id, name, {
+              success: true,
+              itemId,
+              note: "Inputs were already unlocked.",
+            });
+            break;
+          }
+
+          setWhiteboard((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? { ...item, locked: false }
+                : item
+            )
+          );
+
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            locked: false,
+            inputs: target.inputs || {},
+            note: "All input zones are now unlocked. The student can edit their answers again.",
           });
           break;
         }
@@ -540,7 +823,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     setMicLevel(0);
     hideUploadButtonRef.current();
 
-    // Clean up Pinecone namespace (fire-and-forget)
     const ns = namespaceRef.current;
     if (ns) {
       fetch("/api/session/cleanup", {
@@ -572,10 +854,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     setWhiteboardShowRequested(false);
   }, []);
 
-  // --- Notify AI when user manually toggles whiteboard panel ---
   const notifyWhiteboardState = useCallback((open: boolean) => {
     whiteboardOpenRef.current = open;
-    // Only notify if we have an active connection
     if (clientRef.current && statusRef.current === "connected") {
       clientRef.current.sendText(
         open
@@ -584,6 +864,68 @@ export function useLiveSession(): UseLiveSessionReturn {
       );
     }
   }, []);
+
+  // --- Phase 3: Update user input in a whiteboard item ---
+  const updateWhiteboardInput = useCallback(
+    (itemId: string, inputId: string, value: string) => {
+      setWhiteboard((prev) =>
+        prev.map((item) =>
+          item.id === itemId
+            ? {
+                ...item,
+                inputs: { ...(item.inputs || {}), [inputId]: value },
+              }
+            : item
+        )
+      );
+    },
+    []
+  );
+
+  // --- Phase 4: User manually edits whiteboard content ---
+  const editWhiteboardContent = useCallback(
+    (itemId: string, newContent: string) => {
+      const items = whiteboardRef.current;
+      const target = items.find((item) => item.id === itemId);
+      if (!target || target.content === newContent) return;
+
+      const oldContent = target.content;
+
+      // Find the actual changed portion for a concise AI notification
+      const diff = computeSimpleDiff(oldContent, newContent);
+
+      const edit = {
+        oldText: oldContent,
+        newText: newContent,
+        timestamp: Date.now(),
+      };
+
+      setWhiteboard((prev) =>
+        prev.map((item) =>
+          item.id === itemId
+            ? {
+                ...item,
+                content: newContent,
+                userEdits: [...(item.userEdits || []), edit],
+              }
+            : item
+        )
+      );
+
+      // Notify the AI about the edit
+      if (clientRef.current && statusRef.current === "connected") {
+        const truncatedOld = diff.removed.slice(0, 200);
+        const truncatedNew = diff.added.slice(0, 200);
+
+        clientRef.current.sendText(
+          `[WHITEBOARD_EDIT: ${itemId}] The student edited a whiteboard section.\n` +
+          `Changed: "${truncatedOld}${diff.removed.length > 200 ? "..." : ""}"\n` +
+          `To: "${truncatedNew}${diff.added.length > 200 ? "..." : ""}"`
+        );
+      }
+    },
+    []
+  );
 
   // --- UI dismissals ---
   const dismissUploadUI = useCallback(() => hideUploadButtonRef.current(), []);
@@ -600,13 +942,11 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // --- Mid-session document upload ---
   const uploadDocument = useCallback(async (file: File) => {
-    // Hide the upload button immediately
     hideUploadButtonRef.current();
 
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
 
-    // Tell the AI the upload has started
     clientRef.current?.sendText(
       `[UPLOAD_EVENT: STARTED] filename: "${file.name}"`
     );
@@ -692,6 +1032,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     onImageCaptured,
     uploadDocument,
     clearUploadStatus,
+    updateWhiteboardInput,
+    editWhiteboardContent,
   };
 }
 
@@ -721,4 +1063,35 @@ function waitForTurnComplete(
       }
     });
   });
+}
+
+/**
+ * Compute a simple diff between two strings.
+ * Finds the common prefix and suffix, then extracts what was removed vs added.
+ * Good enough for showing the AI what a user changed.
+ */
+function computeSimpleDiff(
+  oldText: string,
+  newText: string
+): { removed: string; added: string } {
+  // Find common prefix
+  let prefixLen = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (prefixLen < minLen && oldText[prefixLen] === newText[prefixLen]) {
+    prefixLen++;
+  }
+
+  // Find common suffix (not overlapping with prefix)
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    oldText[oldText.length - 1 - suffixLen] === newText[newText.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const removed = oldText.slice(prefixLen, oldText.length - suffixLen);
+  const added = newText.slice(prefixLen, newText.length - suffixLen);
+
+  return { removed, added };
 }

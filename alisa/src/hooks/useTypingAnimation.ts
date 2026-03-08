@@ -3,28 +3,21 @@
 // Progressive text reveal hook for the whiteboard.
 //
 // Streams characters at a configurable speed, but is "block-aware":
-// when it encounters a special block ($$LaTeX$$, ```code```, ![image](url)),
-// it buffers until the block is complete, then releases it all at once.
-// This prevents half-rendered equations or broken code fences.
-//
-// Usage:
-//   const { displayed, isAnimating } = useTypingAnimation(fullText, { speed: 18 });
+// when it encounters a special block ($$LaTeX$$, ```code```,
+// ![image](url), {{input:id:placeholder}}), it buffers until
+// the block is complete, then releases it all at once.
 
 "use client";
 
 import { useEffect, useRef, useState } from "react";
 
 interface TypingOptions {
-  /** Milliseconds per character for normal text (default: 18) */
   speed?: number;
-  /** Whether to animate at all (default: true) */
   enabled?: boolean;
 }
 
 interface TypingResult {
-  /** The portion of text to display right now */
   displayed: string;
-  /** Whether the animation is still in progress */
   isAnimating: boolean;
 }
 
@@ -54,22 +47,25 @@ function findBlockEnd(text: string, pos: number): number {
     }
   }
 
+  // Input zones: {{input:id:placeholder}}
+  if (text.startsWith("{{input:", pos)) {
+    const close = text.indexOf("}}", pos + 8);
+    if (close !== -1) return close + 2;
+  }
+
   return -1;
 }
 
 /**
  * Determine how many characters to advance from `currentPos`.
- * For normal text: 1 character.
- * For special blocks: jump to end of the entire block.
  */
 function getNextChunk(text: string, currentPos: number): number {
   const blockEnd = findBlockEnd(text, currentPos);
   if (blockEnd !== -1) {
-    // Release the entire block at once
     return blockEnd - currentPos;
   }
 
-  // Inline math $...$: if we hit a lone $, skip to closing $
+  // Inline math $...$
   if (text[currentPos] === "$" && text[currentPos + 1] !== "$") {
     const close = text.indexOf("$", currentPos + 1);
     if (close !== -1 && !text.substring(currentPos + 1, close).includes("\n")) {
@@ -77,13 +73,13 @@ function getNextChunk(text: string, currentPos: number): number {
     }
   }
 
-  // Normal text — grab multiple characters per tick for faster feel
-  // Stop at newlines or before a special delimiter so blocks still land cleanly
+  // Normal text — grab multiple characters per tick
+  // Stop at newlines or before a special delimiter
   const maxChars = 3;
   let end = currentPos + 1;
   while (end < currentPos + maxChars && end < text.length) {
     const ch = text[end];
-    if (ch === "$" || ch === "`" || ch === "!" || ch === "\n") break;
+    if (ch === "$" || ch === "`" || ch === "!" || ch === "\n" || ch === "{") break;
     end++;
   }
   return end - currentPos;
@@ -101,14 +97,10 @@ export function useTypingAnimation(
   const lastTickRef = useRef(0);
   const posRef = useRef(0);
 
-  // When text changes, update target and keep current position
-  // (so appended content streams from where we left off)
   useEffect(() => {
     setTargetText(text);
   }, [text]);
 
-  // Reset position when we get completely new content
-  // (detected by the new text not starting with what we've shown)
   useEffect(() => {
     const currentlyShown = targetText.slice(0, posRef.current);
     if (!text.startsWith(currentlyShown) || posRef.current > text.length) {
@@ -117,7 +109,6 @@ export function useTypingAnimation(
     }
   }, [text, targetText]);
 
-  // Animation loop
   useEffect(() => {
     if (!enabled) {
       setPos(targetText.length);
@@ -152,7 +143,6 @@ export function useTypingAnimation(
     };
   }, [targetText, speed, enabled]);
 
-  // Keep ref in sync
   useEffect(() => {
     posRef.current = pos;
   }, [pos]);

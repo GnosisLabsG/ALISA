@@ -21,14 +21,28 @@ export type DocumentUploadStatus =
   | "done"
   | "error";
 
+export interface WhiteboardUserEdit {
+  /** What the text was before the edit */
+  oldText: string;
+  /** What the user changed it to */
+  newText: string;
+  /** When the edit happened */
+  timestamp: number;
+}
+
 export interface WhiteboardItem {
   id: string;
-  // "markdown" is the new unified type — AI writes rich markdown
-  // Legacy types kept for backward compatibility
   contentType: "markdown" | "latex" | "image" | "table" | "code" | "steps" | "text";
   content: string;
   title?: string;
   addedAt: number;
+
+  // Phase 3: Interactive input zones
+  inputs?: Record<string, string>;
+  locked?: boolean;
+
+  // Phase 4: User edit tracking
+  userEdits?: WhiteboardUserEdit[];
 }
 
 export interface SessionConfig {
@@ -76,6 +90,9 @@ export interface LiveSessionActions {
   clearWhiteboardHideRequest: () => void;
   clearWhiteboardShowRequest: () => void;
   notifyWhiteboardState: (open: boolean) => void;
+  updateWhiteboardInput: (itemId: string, inputId: string, value: string) => void;
+  /** User manually edits a whiteboard section's content. Tracks the diff and notifies AI. */
+  editWhiteboardContent: (itemId: string, newContent: string) => void;
 }
 
 export type UseLiveSessionReturn = LiveSessionState & LiveSessionActions;
