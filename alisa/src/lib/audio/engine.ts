@@ -2,19 +2,18 @@
 //
 // Manages mic capture (16kHz PCM → base64) and audio playback (24kHz PCM).
 //
-// Playback pipeline (v2 — smooth audio):
-//   1. Incoming PCM chunks are decoded (Int16→Float32) and resampled
-//   2. Samples accumulate in a jitter buffer
-//   3. Once the buffer has enough data, playback begins
-//   4. Accumulated samples are consolidated into ~100ms AudioBuffers
-//   5. Fade-in applied only on first chunk after silence
-//   6. Fade-out applied only when silence gap detected
-//   7. Small scheduling gaps bridged smoothly; only large gaps hard-reset
+// Playback pipeline (v2.1 — smooth + reliable):
+//   1. Incoming PCM chunks decoded + resampled
+//   2. Jitter buffer accumulates before first playback
+//   3. Consolidation into ~100ms AudioBuffers
+//   4. Smart fading at speech boundaries only
+//   5. Soft gap recovery for small gaps
+//   6. Accumulator cap prevents unbounded memory growth
 //
-// Mobile reliability:
-//   - AudioContext without forced sampleRate
-//   - iOS unlock via touch/click listeners
-//   - getUserMedia with `ideal` constraints
+// Reliability:
+//   - latencyHint: "playback" for consistent scheduling on mobile
+//   - Page Visibility API: mic paused when tab hidden, resumed on return
+//   - iOS AudioContext unlock via user gesture listeners
 //   - ScriptProcessorNode fallback if AudioWorklet fails
 
 import {
@@ -28,17 +27,16 @@ import {
   LARGE_GAP_THRESHOLD_S,
   SMALL_GAP_LEAD_S,
   PLAYBACK_IDLE_TIMEOUT_MS,
+  MAX_ACCUMULATOR_MS,
   AUDIO_DEBUG,
 } from "@/lib/constants";
 
 type AudioChunkHandler = (base64: string) => void;
 
-// ScriptProcessor fallback config
 const SCRIPT_PROCESSOR_BUFFER = 4096;
 
 // -----------------------------------------------
-// Debug logger — can be toggled at runtime via
-// (window as any).__ALISA_AUDIO_DEBUG = true
+// Debug logger
 // -----------------------------------------------
 
 function audioLog(...args: unknown[]) {
@@ -58,9 +56,9 @@ export class AudioEngine {
   private onAudioChunk: AudioChunkHandler | null = null;
   private _useWorklet = true;
 
-  // ScriptProcessor fallback state
+  // ScriptProcessor fallback
   private _spBuffer: number[] = [];
-  private _spChunkSize = 1600; // ~100ms at 16kHz
+  private _spChunkSize = 1600;
 
   // --- Playback state ---
   private playbackQueue: AudioBuffer[] = [];
@@ -69,21 +67,27 @@ export class AudioEngine {
   private isPlaying = false;
   private _isMicActive = false;
 
-  // --- Jitter buffer state ---
+  // --- Jitter buffer ---
   private pcmAccumulator: number[] = [];
   private jitterReady = false;
   private needsFadeIn = true;
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxAccumulatorSamples = 0; // computed after init from context rate
 
   // --- Playback-complete callback ---
   private _onPlaybackIdle: (() => void) | null = null;
   private _playbackIdleFired = true;
 
-  // --- Stats (exposed for debug) ---
+  // --- Stats ---
   private _chunksReceived = 0;
   private _buffersScheduled = 0;
 
-  // iOS unlock listeners
+  // --- Visibility handling ---
+  private _visibilityHandler: (() => void) | null = null;
+  private _micWasActiveBeforeHide = false;
+  private _savedOnAudioChunk: AudioChunkHandler | null = null;
+
+  // iOS unlock
   private _unlockBound: (() => void) | null = null;
 
   get isMicActive() {
@@ -98,17 +102,10 @@ export class AudioEngine {
     return this.micSource;
   }
 
-  /**
-   * Register a callback that fires when all audio has finished playing.
-   * Accumulator empty + queue empty + all scheduled sources ended.
-   */
   set onPlaybackIdle(cb: (() => void) | null) {
     this._onPlaybackIdle = cb;
   }
 
-  /**
-   * Whether the engine has pending audio in any stage of the pipeline.
-   */
   get hasPendingAudio(): boolean {
     return (
       this.pcmAccumulator.length > 0 ||
@@ -117,9 +114,6 @@ export class AudioEngine {
     );
   }
 
-  /**
-   * Check if playback just became idle and fire the callback.
-   */
   private checkPlaybackIdle() {
     if (!this.hasPendingAudio && !this._playbackIdleFired) {
       this._playbackIdleFired = true;
@@ -133,10 +127,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Returns a promise that resolves when the playback pipeline is idle.
-   * Resolves immediately if already idle. Safety timeout prevents hanging.
-   */
   waitForIdle(timeoutMs = PLAYBACK_IDLE_TIMEOUT_MS): Promise<void> {
     if (!this.hasPendingAudio) return Promise.resolve();
 
@@ -169,13 +159,27 @@ export class AudioEngine {
 
   async init() {
     const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.audioContext = new Ctx();
+
+    // Use "playback" latencyHint for consistent scheduling.
+    // This gives the browser larger internal buffers, reducing
+    // glitches on mobile at the cost of ~150ms extra latency —
+    // imperceptible for AI voice output.
+    this.audioContext = new Ctx({ latencyHint: "playback" });
+
+    // Compute accumulator cap based on actual context sample rate
+    this.maxAccumulatorSamples = Math.floor(
+      this.audioContext.sampleRate * MAX_ACCUMULATOR_MS / 1000
+    );
 
     console.log(
-      `[AudioEngine] Created context at ${this.audioContext.sampleRate}Hz, state: ${this.audioContext.state}`
+      `[AudioEngine] Created context at ${this.audioContext.sampleRate}Hz, ` +
+      `state: ${this.audioContext.state}, ` +
+      `baseLatency: ${this.audioContext.baseLatency?.toFixed(3) ?? "N/A"}s, ` +
+      `accumulatorCap: ${this.maxAccumulatorSamples} samples`
     );
 
     this.installUnlockListeners();
+    this.installVisibilityHandler();
 
     try {
       await this.audioContext.audioWorklet.addModule(
@@ -223,6 +227,69 @@ export class AudioEngine {
   }
 
   // =================================================================
+  // Page Visibility Handling
+  //
+  // On mobile, switching tabs or locking the screen can suspend the
+  // AudioContext and cause mic audio to be garbage or silent.
+  // We proactively mute mic tracks when hidden and resume on return.
+  // =================================================================
+
+  private installVisibilityHandler() {
+    if (typeof document === "undefined") return;
+
+    this._visibilityHandler = () => {
+      if (document.visibilityState === "hidden") {
+        this.onPageHidden();
+      } else {
+        this.onPageVisible();
+      }
+    };
+
+    document.addEventListener("visibilitychange", this._visibilityHandler);
+  }
+
+  private onPageHidden() {
+    audioLog("Page hidden — muting mic tracks");
+
+    // Mute mic tracks instead of fully stopping (keeps stream alive)
+    this._micWasActiveBeforeHide = this._isMicActive;
+    if (this.micStream) {
+      this.micStream.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+    }
+  }
+
+  private onPageVisible() {
+    audioLog("Page visible — resuming");
+
+    // Resume AudioContext (may have been suspended by OS)
+    if (this.audioContext?.state === "suspended") {
+      this.audioContext.resume().then(() => {
+        audioLog(`Context resumed on visibility, state: ${this.audioContext?.state}`);
+      }).catch(() => {});
+    }
+
+    // Unmute mic tracks
+    if (this._micWasActiveBeforeHide && this.micStream) {
+      this.micStream.getAudioTracks().forEach((t) => {
+        t.enabled = true;
+      });
+      audioLog("Mic tracks re-enabled");
+    }
+  }
+
+  /**
+   * Whether the page is currently visible.
+   * Useful for the session hook to decide if reconnection UI should show.
+   */
+  get isPageVisible(): boolean {
+    return typeof document !== "undefined"
+      ? document.visibilityState === "visible"
+      : true;
+  }
+
+  // =================================================================
   // Mic Capture
   // =================================================================
 
@@ -230,6 +297,7 @@ export class AudioEngine {
     if (!this.audioContext) throw new Error("AudioEngine not initialized");
 
     this.onAudioChunk = onChunk;
+    this._savedOnAudioChunk = onChunk;
 
     if (this.audioContext.state === "suspended") {
       try {
@@ -269,6 +337,15 @@ export class AudioEngine {
     }
 
     this._isMicActive = true;
+
+    // If page is already hidden when mic starts (edge case during reconnect),
+    // mute immediately
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      this.micStream.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+      this._micWasActiveBeforeHide = true;
+    }
   }
 
   private startWorkletCapture() {
@@ -337,7 +414,9 @@ export class AudioEngine {
     this.micSource = null;
     this.micStream = null;
     this.onAudioChunk = null;
+    this._savedOnAudioChunk = null;
     this._isMicActive = false;
+    this._micWasActiveBeforeHide = false;
     this._spBuffer = [];
   }
 
@@ -345,9 +424,6 @@ export class AudioEngine {
   // Playback Pipeline
   // =================================================================
 
-  /**
-   * Enqueue raw PCM audio (24kHz, 16-bit, mono) for smooth playback.
-   */
   playAudio(pcmData: ArrayBuffer) {
     if (!this.audioContext) return;
 
@@ -356,29 +432,34 @@ export class AudioEngine {
     }
 
     this._chunksReceived++;
-
-    // Reset silence timer — we're still receiving audio
     this.resetSilenceTimer();
-
-    // Mark that we have pending audio
     this._playbackIdleFired = false;
 
-    // Step 1: Int16 → Float32
+    // Int16 → Float32
     const int16 = new Int16Array(pcmData);
     let float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768;
     }
 
-    // Step 2: Resample to AudioContext rate
+    // Resample to context rate
     const ctxRate = this.audioContext.sampleRate;
     if (ctxRate !== PLAYBACK_SAMPLE_RATE) {
       float32 = resample(float32, PLAYBACK_SAMPLE_RATE, ctxRate);
     }
 
-    // Step 3: Push to accumulator
+    // Push to accumulator
     for (let i = 0; i < float32.length; i++) {
       this.pcmAccumulator.push(float32[i]);
+    }
+
+    // --- Accumulator backpressure ---
+    // If Gemini sends faster than we can play, cap the accumulator
+    // by dropping oldest samples. This prevents unbounded memory growth.
+    if (this.maxAccumulatorSamples > 0 && this.pcmAccumulator.length > this.maxAccumulatorSamples) {
+      const excess = this.pcmAccumulator.length - this.maxAccumulatorSamples;
+      this.pcmAccumulator.splice(0, excess);
+      audioLog(`Accumulator capped — dropped ${excess} oldest samples`);
     }
 
     audioLog(
@@ -386,7 +467,7 @@ export class AudioEngine {
       `accumulator: ${this.pcmAccumulator.length}, jitterReady: ${this.jitterReady}`
     );
 
-    // Step 4: Check jitter buffer threshold
+    // Jitter buffer threshold
     if (!this.jitterReady) {
       const samplesNeeded = Math.floor(ctxRate * JITTER_BUFFER_MS / 1000);
       if (this.pcmAccumulator.length >= samplesNeeded) {
@@ -399,13 +480,9 @@ export class AudioEngine {
       }
     }
 
-    // Step 5: Drain into scheduled buffers
     this.drainAccumulator();
   }
 
-  /**
-   * Drain the accumulator into consolidated AudioBuffers and schedule them.
-   */
   private drainAccumulator() {
     if (!this.audioContext || this.pcmAccumulator.length === 0) return;
 
@@ -432,10 +509,6 @@ export class AudioEngine {
     this.scheduleBuffers();
   }
 
-  /**
-   * Flush remaining accumulated samples with a fade-out.
-   * Called when no new audio arrives for SILENCE_TIMEOUT_MS.
-   */
   private flushAccumulator() {
     if (!this.audioContext || this.pcmAccumulator.length === 0) {
       this.checkPlaybackIdle();
@@ -468,9 +541,6 @@ export class AudioEngine {
     }, SILENCE_TIMEOUT_MS);
   }
 
-  /**
-   * Schedule all queued AudioBuffers for gapless playback.
-   */
   private scheduleBuffers() {
     if (!this.audioContext || this.playbackQueue.length === 0) return;
 
@@ -516,9 +586,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Immediately stop all playback and reset the pipeline.
-   */
   flush() {
     audioLog("flush() — clearing entire pipeline");
 
@@ -560,6 +627,13 @@ export class AudioEngine {
     this.stopMic();
     this.flush();
 
+    // Remove visibility handler
+    if (this._visibilityHandler) {
+      document.removeEventListener("visibilitychange", this._visibilityHandler);
+      this._visibilityHandler = null;
+    }
+
+    // Remove unlock listeners
     if (this._unlockBound) {
       const events = ["touchstart", "touchend", "mousedown", "click", "keydown"];
       events.forEach((e) =>
@@ -575,7 +649,7 @@ export class AudioEngine {
   }
 
   // =================================================================
-  // Mic audio processing helpers
+  // Mic audio helpers
   // =================================================================
 
   private downsampleMic(

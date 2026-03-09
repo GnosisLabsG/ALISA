@@ -10,20 +10,28 @@ export const MIC_SAMPLE_RATE = 16000;
 export const PLAYBACK_SAMPLE_RATE = 24000;
 
 // Audio config — playback pipeline tuning
-// Adjust these to trade latency vs smoothness.
-// Higher JITTER_BUFFER_MS = smoother but more delay before first word.
-export const SCHEDULE_AHEAD_S = 0.1;            // 100ms lead time before first buffer plays
-export const FADE_SAMPLES = 24;                  // ~1ms at 24kHz — gentle fade at speech boundaries
-export const JITTER_BUFFER_MS = 150;             // accumulate before starting playback
-export const CONSOLIDATION_MS = 100;             // merge samples into ~100ms AudioBuffers
-export const SILENCE_TIMEOUT_MS = 150;           // no new audio for this long → flush with fade-out
-export const LARGE_GAP_THRESHOLD_S = 0.2;        // >200ms gap → hard-reset scheduling timeline
-export const SMALL_GAP_LEAD_S = 0.01;            // 10ms lead for bridging small gaps
-export const PLAYBACK_IDLE_TIMEOUT_MS = 5000;    // safety timeout for waitForIdle()
+export const SCHEDULE_AHEAD_S = 0.1;
+export const FADE_SAMPLES = 24;
+export const JITTER_BUFFER_MS = 150;
+export const CONSOLIDATION_MS = 100;
+export const SILENCE_TIMEOUT_MS = 150;
+export const LARGE_GAP_THRESHOLD_S = 0.2;
+export const SMALL_GAP_LEAD_S = 0.01;
+export const PLAYBACK_IDLE_TIMEOUT_MS = 5000;
 
-// Audio debug — set to true to see per-chunk scheduling logs
-// Can also be toggled at runtime: (window as any).__ALISA_AUDIO_DEBUG = true
+// Audio config — accumulator backpressure
+// Cap prevents unbounded memory growth if Gemini sends faster than playback.
+// 5 seconds of audio at 48kHz = ~240k samples — safe upper bound.
+export const MAX_ACCUMULATOR_MS = 5000;
+
+// Audio debug
 export const AUDIO_DEBUG = false;
+
+// WebSocket health monitoring
+// How often to check WebSocket readyState (ms)
+export const WS_HEALTH_INTERVAL_MS = 5000;
+// If no message received for this long during an active session, consider stale (ms)
+export const WS_STALE_TIMEOUT_MS = 30_000;
 
 // RAG config
 export const PRELOAD_CHUNK_COUNT = 10;

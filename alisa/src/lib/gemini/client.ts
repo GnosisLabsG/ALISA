@@ -2,15 +2,15 @@
 //
 // Low-level WebSocket client for Gemini Live API.
 //
-// Key reliability features:
-//   - Audio gating: mic audio is silently dropped while a tool call
-//     is pending. Gemini rejects realtimeInput during that window
-//     and responds with a 1008 policy violation if it receives any.
-//   - Message queuing: sendText() calls during a pending tool call
-//     are buffered and flushed after the tool response is sent.
-//   - GoAway handling: the server sends a goAway message before
-//     the 10-min connection limit; we surface it so the session
-//     layer can reconnect proactively.
+// Reliability features:
+//   - Audio gating during tool calls (prevents 1008 policy violations)
+//   - Message queuing when tool calls are pending
+//   - GoAway handling for proactive reconnection
+//   - WebSocket health monitoring: periodic readyState checks +
+//     stale connection detection when no messages arrive for too long.
+//     Catches silently dead sockets (common on mobile network switches).
+//   - Page visibility-aware: immediate health check when tab returns
+//     from background, catching connections killed by the OS.
 
 import type {
   GeminiLiveConfig,
@@ -21,14 +21,16 @@ import type {
   ToolResponseMessage,
   ServerMessage,
 } from "./types";
-import { GEMINI_API_VERSION } from "@/lib/constants";
+import {
+  GEMINI_API_VERSION,
+  WS_HEALTH_INTERVAL_MS,
+  WS_STALE_TIMEOUT_MS,
+} from "@/lib/constants";
 
 type EventHandler = (event: GeminiLiveEvent) => void;
 
 const WS_BASE = "wss://generativelanguage.googleapis.com";
 
-// Context window compression config — keeps sessions alive longer.
-// Trigger at 100k tokens, compress down to 50k.
 const COMPRESSION_TRIGGER_TOKENS = 100_000;
 const COMPRESSION_TARGET_TOKENS = 50_000;
 
@@ -41,12 +43,15 @@ export class GeminiLiveClient {
   private _lastCloseCode: number | null = null;
   private _lastCloseReason: string | null = null;
 
-  // --- Tool call gating state ---
-  // Counter instead of boolean — supports multiple concurrent tool calls.
-  // Audio stays gated until ALL pending tool calls have resolved.
+  // Tool call gating
   private _toolCallCount = 0;
   private _pendingMessages: unknown[] = [];
   private _audioDropCount = 0;
+
+  // Health monitoring
+  private _healthInterval: ReturnType<typeof setInterval> | null = null;
+  private _lastMessageAt = 0;
+  private _visibilityHandler: (() => void) | null = null;
 
   constructor(config: GeminiLiveConfig) {
     this.config = config;
@@ -68,9 +73,20 @@ export class GeminiLiveClient {
     return this._lastCloseReason;
   }
 
-  /** Whether any tool call is currently being processed. */
   get toolCallPending() {
     return this._toolCallCount > 0;
+  }
+
+  /**
+   * Check if the WebSocket is in a healthy state.
+   * Returns false if the socket is closed/closing or if no messages
+   * have been received for longer than the stale timeout.
+   */
+  get isHealthy(): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this._lastMessageAt === 0) return true; // just connected, no messages yet
+    const elapsed = Date.now() - this._lastMessageAt;
+    return elapsed < WS_STALE_TIMEOUT_MS;
   }
 
   // --- Event system ---
@@ -97,10 +113,11 @@ export class GeminiLiveClient {
       this._resumptionHandle = resumptionHandle;
     }
 
-    // Reset gating state on new connection
+    // Reset state
     this._toolCallCount = 0;
     this._pendingMessages = [];
     this._audioDropCount = 0;
+    this._lastMessageAt = 0;
 
     return new Promise((resolve, reject) => {
       const wsUrl = `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent?key=${this.config.apiKey}`;
@@ -112,6 +129,7 @@ export class GeminiLiveClient {
       };
 
       this.ws.onmessage = (event) => {
+        this._lastMessageAt = Date.now();
         this.handleMessage(event.data, resolve);
       };
 
@@ -124,6 +142,7 @@ export class GeminiLiveClient {
       this.ws.onclose = (e) => {
         this._isConnected = false;
         this.forceResetToolCallState();
+        this.stopHealthCheck();
         this._lastCloseCode = e.code;
         this._lastCloseReason = e.reason || "Connection closed";
         this.emit({
@@ -136,6 +155,7 @@ export class GeminiLiveClient {
   }
 
   disconnect() {
+    this.stopHealthCheck();
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -144,14 +164,91 @@ export class GeminiLiveClient {
     }
   }
 
-  // --- Tool call gating ---
+  // --- Health monitoring ---
 
   /**
-   * Mark that a tool call is being processed. Increments the counter.
-   * While any tool calls are pending:
-   *   - sendAudio() calls are silently dropped (prevents 1008 crashes)
-   *   - sendText() calls are queued and flushed after ALL resolve
+   * Start periodic WebSocket health checks.
+   * Called automatically after setup completes.
+   *
+   * Checks:
+   * 1. readyState — catches sockets that silently closed (mobile network switch)
+   * 2. Stale timeout — catches sockets that are "open" but receiving nothing
+   *
+   * Also installs a visibilitychange listener for an immediate check
+   * when the user returns to the tab.
    */
+  private startHealthCheck() {
+    this.stopHealthCheck();
+
+    this._healthInterval = setInterval(() => {
+      this.runHealthCheck();
+    }, WS_HEALTH_INTERVAL_MS);
+
+    // Immediate health check when tab becomes visible again
+    if (typeof document !== "undefined") {
+      this._visibilityHandler = () => {
+        if (document.visibilityState === "visible") {
+          console.log("[GeminiLive] Tab visible — running health check");
+          // Small delay to let the browser re-establish network
+          setTimeout(() => this.runHealthCheck(), 500);
+        }
+      };
+      document.addEventListener("visibilitychange", this._visibilityHandler);
+    }
+  }
+
+  private stopHealthCheck() {
+    if (this._healthInterval) {
+      clearInterval(this._healthInterval);
+      this._healthInterval = null;
+    }
+    if (this._visibilityHandler) {
+      document.removeEventListener("visibilitychange", this._visibilityHandler);
+      this._visibilityHandler = null;
+    }
+  }
+
+  private runHealthCheck() {
+    if (!this._isConnected) return;
+
+    // Check 1: readyState
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      console.warn(
+        `[GeminiLive] Health check: socket not open (readyState: ${this.ws?.readyState})`
+      );
+      this._isConnected = false;
+      this.forceResetToolCallState();
+      this.stopHealthCheck();
+      this.emit({
+        type: "disconnected",
+        reason: "WebSocket silently closed (detected by health check)",
+        code: this.ws?.readyState === WebSocket.CLOSED ? 1006 : undefined,
+      });
+      return;
+    }
+
+    // Check 2: stale connection (no messages for too long)
+    // Only check if we've received at least one message before
+    if (this._lastMessageAt > 0) {
+      const elapsed = Date.now() - this._lastMessageAt;
+      if (elapsed > WS_STALE_TIMEOUT_MS) {
+        console.warn(
+          `[GeminiLive] Health check: no messages for ${(elapsed / 1000).toFixed(0)}s — connection may be stale`
+        );
+        // Don't force-disconnect yet — emit a warning event.
+        // The session hook can decide whether to reconnect.
+        this.emit({
+          type: "error",
+          error: new Error(
+            `No messages received for ${Math.floor(elapsed / 1000)}s — connection may be stale`
+          ),
+        });
+      }
+    }
+  }
+
+  // --- Tool call gating ---
+
   markToolCallPending() {
     this._toolCallCount++;
     if (this._toolCallCount === 1) {
@@ -160,11 +257,6 @@ export class GeminiLiveClient {
     }
   }
 
-  /**
-   * Decrement the tool call counter. When it reaches zero,
-   * flush any queued messages and re-enable audio.
-   * Call this AFTER sendToolResponse().
-   */
   clearToolCallPending() {
     this._toolCallCount = Math.max(0, this._toolCallCount - 1);
 
@@ -176,7 +268,6 @@ export class GeminiLiveClient {
       }
       this._audioDropCount = 0;
 
-      // Flush queued messages
       if (this._pendingMessages.length > 0) {
         console.log(
           `[GeminiLive] Flushing ${this._pendingMessages.length} queued message(s)`
@@ -193,17 +284,13 @@ export class GeminiLiveClient {
     }
   }
 
-  /**
-   * Force-clear all pending tool calls. Used when Gemini cancels
-   * tool calls (e.g. user interrupted) or on disconnect.
-   */
   forceResetToolCallState() {
     this._toolCallCount = 0;
     this._audioDropCount = 0;
     this._pendingMessages = [];
   }
 
-  // --- Setup message ---
+  // --- Setup ---
 
   private sendSetup(resumptionHandle?: string) {
     const setup: SetupMessage = {
@@ -216,7 +303,6 @@ export class GeminiLiveClient {
         sessionResumption: resumptionHandle
           ? { handle: resumptionHandle }
           : {},
-        // Enable context window compression for longer sessions
         contextWindowCompression: {
           triggerTokens: COMPRESSION_TRIGGER_TOKENS,
           slidingWindow: {
@@ -247,7 +333,7 @@ export class GeminiLiveClient {
     this.send(setup);
   }
 
-  // --- Incoming message handling ---
+  // --- Incoming messages ---
 
   private handleMessage(
     raw: string | ArrayBuffer | Blob,
@@ -278,15 +364,17 @@ export class GeminiLiveClient {
       return;
     }
 
-    // Setup complete
+    // Setup complete — start health monitoring
     if (msg.setupComplete) {
       this._isConnected = true;
+      this._lastMessageAt = Date.now();
+      this.startHealthCheck();
       this.emit({ type: "connected" });
       onSetupComplete?.();
       return;
     }
 
-    // GoAway — server is about to close the connection
+    // GoAway
     if (msg.goAway) {
       console.warn(
         `[GeminiLive] GoAway received — connection closing in ${msg.goAway.timeLeft}`
@@ -295,7 +383,6 @@ export class GeminiLiveClient {
         type: "go_away",
         timeLeft: msg.goAway.timeLeft,
       });
-      // Don't return — there may be other fields in the same message
     }
 
     // Session resumption
@@ -329,7 +416,7 @@ export class GeminiLiveClient {
       return;
     }
 
-    // Server content (audio, text, turn events)
+    // Server content
     if (msg.serverContent) {
       const sc = msg.serverContent;
 
@@ -364,14 +451,10 @@ export class GeminiLiveClient {
 
   // --- Outgoing messages ---
 
-  /**
-   * Send raw PCM audio data as base64.
-   * GATED: silently dropped while a tool call is pending.
-   */
   sendAudio(base64Data: string) {
     if (this.toolCallPending) {
       this._audioDropCount++;
-      return; // Drop audio — Gemini rejects realtimeInput during tool calls
+      return;
     }
 
     const msg: RealtimeInputMessage = {
@@ -387,11 +470,6 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
-  /**
-   * Send a text message as user input.
-   * QUEUED: if a tool call is pending, the message is buffered
-   * and sent after the tool response.
-   */
   sendText(text: string, role: "user" | "model" = "user") {
     const msg: ClientContentMessage = {
       clientContent: {
@@ -411,10 +489,6 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
-  /**
-   * Send a function response back to Gemini after handling a tool call.
-   * NOT gated — this is what Gemini is waiting for.
-   */
   sendToolResponse(
     id: string,
     name: string,
@@ -428,10 +502,6 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
-  /**
-   * Send an image as user input.
-   * QUEUED: if a tool call is pending, buffered until after.
-   */
   sendImage(base64Data: string, mimeType: string, text?: string) {
     const parts: ClientContentMessage["clientContent"]["turns"][0]["parts"] = [
       { inlineData: { mimeType, data: base64Data } },

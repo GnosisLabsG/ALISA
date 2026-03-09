@@ -2,19 +2,14 @@
 //
 // Core session hook for managing the Gemini Live connection.
 //
-// Reliability improvements:
-//   - Audio gating: client.markToolCallPending() silences mic input
-//     during tool processing, preventing 1008 policy violations.
-//   - Tool call timeout: every tool call is wrapped in a race against
-//     TOOL_CALL_TIMEOUT_MS. If it exceeds the limit an error response
-//     is sent to Gemini so the session never hangs.
-//   - GoAway handling: proactive reconnection when the server warns
-//     the 10-min connection limit is approaching.
-//   - Error boundaries: unhandled throws inside tool handlers are
-//     caught and surfaced to Gemini as error responses.
-//   - Deferred idle state: aiState stays "speaking" until the
-//     AudioEngine's jitter buffer and scheduled sources fully drain,
-//     preventing the orb from going idle while audio is still playing.
+// Reliability features:
+//   - Audio gating during tool calls (prevents 1008 crashes)
+//   - Tool call timeout with error fallback
+//   - GoAway proactive reconnection
+//   - Deferred idle: aiState stays "speaking" until audio fully drains
+//   - Visibility-aware: checks connection health when tab returns from
+//     background, triggers reconnect if socket died while hidden
+//   - WebSocket health monitoring via client.isHealthy
 
 "use client";
 
@@ -127,12 +122,10 @@ export function useLiveSession(): UseLiveSessionReturn {
   const namespaceRef = useRef<string>("");
   const statusRef = useRef<LiveSessionState["status"]>("idle");
   const whiteboardRef = useRef<WhiteboardItem[]>([]);
-  const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null
-  );
+  const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const whiteboardOpenRef = useRef(false);
 
-  // Reconnection state
+  // Reconnection
   const reconnectAttemptRef = useRef(0);
   const isReconnectingRef = useRef(false);
   const sessionDataRef = useRef<{
@@ -143,12 +136,13 @@ export function useLiveSession(): UseLiveSessionReturn {
     voice: string;
   } | null>(null);
 
-  // GoAway-triggered reconnect flag
   const goAwayReconnectRef = useRef(false);
 
-  // Deferred idle: tracks whether Gemini signaled turn_complete
-  // so we can wait for audio playback to finish before going idle.
+  // Deferred idle
   const turnCompleteRef = useRef(false);
+
+  // Visibility-aware reconnection
+  const visibilityHandlerRef = useRef<(() => void) | null>(null);
 
   // Keep refs in sync
   useEffect(() => {
@@ -169,6 +163,11 @@ export function useLiveSession(): UseLiveSessionReturn {
       volumeRef.current?.stop();
       if (uploadDismissTimerRef.current)
         clearTimeout(uploadDismissTimerRef.current);
+      // Remove visibility listener
+      if (visibilityHandlerRef.current) {
+        document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
+        visibilityHandlerRef.current = null;
+      }
     };
   }, []);
 
@@ -191,7 +190,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   });
 
   // -----------------------------------------------
-  // Tool call handler — wrapped in try/catch + timeout
+  // Tool call handler
   // -----------------------------------------------
 
   const handleToolCall = useCallback(
@@ -199,20 +198,16 @@ export function useLiveSession(): UseLiveSessionReturn {
       const client = clientRef.current;
       if (!client) return;
 
-      // Gate audio + queue messages while we process
       client.markToolCallPending();
       setAiState("thinking");
 
       try {
-        // Wrap the actual work in a timeout
         await withTimeout(
           executeToolCall(client, id, name, args),
           TOOL_CALL_TIMEOUT_MS,
           name
         );
       } catch (err) {
-        // Tool call failed or timed out — send error to Gemini
-        // so it doesn't hang waiting forever
         console.error(`[useLiveSession] Tool call "${name}" failed:`, err);
         try {
           client.sendToolResponse(id, name, {
@@ -222,11 +217,9 @@ export function useLiveSession(): UseLiveSessionReturn {
                 : "Tool call failed unexpectedly",
           });
         } catch {
-          // sendToolResponse itself failed — connection may be dead
           console.error("[useLiveSession] Failed to send error tool response");
         }
       } finally {
-        // ALWAYS clear the gate, even if everything crashed
         client.clearToolCallPending();
       }
     },
@@ -234,7 +227,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   );
 
   // -----------------------------------------------
-  // Actual tool execution (separated for timeout wrapper)
+  // Tool execution
   // -----------------------------------------------
 
   async function executeToolCall(
@@ -623,7 +616,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   }
 
   // -----------------------------------------------
-  // GoAway-triggered proactive reconnect
+  // GoAway reconnect
   // -----------------------------------------------
 
   const handleGoAwayReconnect = useCallback(async () => {
@@ -631,12 +624,10 @@ export function useLiveSession(): UseLiveSessionReturn {
     const client = clientRef.current;
     if (!data || !client || goAwayReconnectRef.current) return;
 
-    // Don't reconnect if a tool call is in progress — wait for it
     if (client.toolCallPending) {
       console.log(
         "[useLiveSession] GoAway received but tool call pending — deferring reconnect"
       );
-      // Retry in 2 seconds
       setTimeout(() => handleGoAwayReconnect(), 2000);
       return;
     }
@@ -666,15 +657,11 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       await newClient.connect(handle || undefined);
 
-      // Re-attach mic — wait for any greeting audio to drain first
       if (audioRef.current) {
         audioRef.current.stopMic();
         audioRef.current.flush();
         turnCompleteRef.current = false;
 
-        // Wait for post-reconnect greeting audio to finish playing
-        // before turning mic on (prevents background noise from
-        // interrupting the AI's reconnect greeting)
         await audioRef.current.waitForIdle(5000);
 
         await audioRef.current.startMic((base64) => {
@@ -702,7 +689,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, []);
 
   // -----------------------------------------------
-  // Auto-reconnect on disconnect
+  // Auto-reconnect
   // -----------------------------------------------
 
   const attemptReconnect = useCallback(async () => {
@@ -770,7 +757,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         audioRef.current.stopMic();
         audioRef.current.flush();
 
-        // Wait for the reconnect greeting to finish before opening mic
         await audioRef.current.waitForIdle(5000);
 
         await audioRef.current.startMic((base64) => {
@@ -800,7 +786,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, []);
 
   // -----------------------------------------------
-  // Gemini event handler
+  // Event handler
   // -----------------------------------------------
 
   const handleEvent = useCallback(
@@ -824,15 +810,20 @@ export function useLiveSession(): UseLiveSessionReturn {
           if (isRetryable && !alreadyReconnecting) {
             attemptReconnect();
           } else if (!alreadyReconnecting) {
-            setStatus("error");
-            setError(event.reason || "Disconnected");
+            // Also trigger reconnect for health-check detected disconnects
+            if (event.reason?.includes("health check") && !alreadyReconnecting) {
+              attemptReconnect();
+            } else {
+              setStatus("error");
+              setError(event.reason || "Disconnected");
+            }
           }
           break;
         }
 
         case "audio":
           setAiState("speaking");
-          turnCompleteRef.current = false; // Reset — still receiving audio
+          turnCompleteRef.current = false;
           audioRef.current?.playAudio(event.data);
           break;
 
@@ -841,32 +832,25 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "interrupted":
-          turnCompleteRef.current = false; // Cancel deferred idle
+          turnCompleteRef.current = false;
           audioRef.current?.flush();
           setAiState("idle");
           break;
 
         case "turn_complete":
-          // Don't go idle immediately — audio may still be in the
-          // jitter buffer or scheduled for playback. Defer until
-          // AudioEngine's onPlaybackIdle fires.
           if (audioRef.current?.hasPendingAudio) {
             turnCompleteRef.current = true;
           } else {
-            // No pending audio — go idle immediately
             turnCompleteRef.current = false;
             setAiState("idle");
           }
           break;
 
         case "tool_call":
-          // handleToolCall manages gating internally
           handleToolCall(event.id, event.name, event.args);
           break;
 
         case "tool_call_cancelled":
-          // Gemini cancelled ALL pending tool calls (e.g. user interrupted)
-          // Force-clear so audio flows again immediately
           clientRef.current?.forceResetToolCallState();
           turnCompleteRef.current = false;
           setAiState("idle");
@@ -877,8 +861,14 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "error":
-          setError(event.error.message);
-          setStatus("error");
+          // Stale connection warnings from health check — attempt reconnect
+          if (event.error.message.includes("stale") && !isReconnectingRef.current) {
+            console.warn("[useLiveSession] Stale connection detected, reconnecting...");
+            attemptReconnect();
+          } else {
+            setError(event.error.message);
+            setStatus("error");
+          }
           break;
 
         case "session_resumption":
@@ -892,6 +882,40 @@ export function useLiveSession(): UseLiveSessionReturn {
   useEffect(() => {
     handleEventRef.current = handleEvent;
   }, [handleEvent]);
+
+  // -----------------------------------------------
+  // Visibility-aware health check
+  //
+  // When user returns to the tab after it was in background,
+  // verify the WebSocket is still alive. If not, trigger reconnect.
+  // This catches mobile scenarios where the OS killed the socket.
+  // -----------------------------------------------
+
+  const installVisibilityReconnect = useCallback(() => {
+    // Remove any existing handler
+    if (visibilityHandlerRef.current) {
+      document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
+    }
+
+    const handler = () => {
+      if (document.visibilityState !== "visible") return;
+      if (statusRef.current !== "connected" && statusRef.current !== "reconnecting") return;
+
+      const client = clientRef.current;
+      if (!client) return;
+
+      // Give the browser a moment to re-establish network
+      setTimeout(() => {
+        if (!client.isHealthy && !isReconnectingRef.current && statusRef.current === "connected") {
+          console.warn("[useLiveSession] Tab visible — connection unhealthy, reconnecting...");
+          attemptReconnect();
+        }
+      }, 1000);
+    };
+
+    visibilityHandlerRef.current = handler;
+    document.addEventListener("visibilitychange", handler);
+  }, [attemptReconnect]);
 
   // -----------------------------------------------
   // Shared connection logic
@@ -914,7 +938,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       const audio = new AudioEngine();
       await audio.init();
 
-      // When all audio finishes playing, check if we should go idle
       audio.onPlaybackIdle = () => {
         if (turnCompleteRef.current) {
           turnCompleteRef.current = false;
@@ -939,6 +962,9 @@ export function useLiveSession(): UseLiveSessionReturn {
       setStatus("connecting");
       await client.connect();
 
+      // Install visibility-aware reconnection
+      installVisibilityReconnect();
+
       client.sendText(
         "[SYSTEM: Session started. Greet the student briefly and let them know you're ready to help.]"
       );
@@ -954,10 +980,10 @@ export function useLiveSession(): UseLiveSessionReturn {
         volumeRef.current = vol;
       }
     },
-    [handleEvent]
+    [handleEvent, installVisibilityReconnect]
   );
 
-  // --- Start session (full flow) ---
+  // --- Start session ---
   const startSession = useCallback(
     async (config: SessionConfig) => {
       try {
@@ -1031,6 +1057,12 @@ export function useLiveSession(): UseLiveSessionReturn {
     setAiState("idle");
     setMicLevel(0);
     hideUploadButtonRef.current();
+
+    // Remove visibility reconnect handler
+    if (visibilityHandlerRef.current) {
+      document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
+      visibilityHandlerRef.current = null;
+    }
 
     const ns = namespaceRef.current;
     if (ns) {
