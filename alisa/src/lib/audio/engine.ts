@@ -2,8 +2,8 @@
 //
 // Manages mic capture (16kHz PCM → base64) and audio playback (24kHz PCM).
 //
-// Playback pipeline (v2.2 — ring buffer):
-//   1. Incoming PCM chunks decoded + resampled
+// Playback pipeline (v2.2 — ring buffer + optimized hot path):
+//   1. Incoming PCM chunks decoded (fast multiply) + resampled
 //   2. Pushed into a fixed-capacity RingBuffer (O(1), no GC pressure)
 //   3. Jitter buffer waits for ~150ms before first playback
 //   4. Consolidation drains ~100ms blocks from the ring buffer
@@ -422,18 +422,14 @@ export class AudioEngine {
     this.resetSilenceTimer();
     this._playbackIdleFired = false;
 
-    // Int16 → Float32
-    const int16 = new Int16Array(pcmData);
-    let float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) {
-      float32[i] = int16[i] / 32768;
-    }
+    // Int16 → Float32 using fast multiply instead of division
+    const rawFloat32 = convertPcmToFloat32(pcmData);
 
     // Resample to context rate
     const ctxRate = this.audioContext.sampleRate;
-    if (ctxRate !== PLAYBACK_SAMPLE_RATE) {
-      float32 = resample(float32, PLAYBACK_SAMPLE_RATE, ctxRate);
-    }
+    const float32 = ctxRate !== PLAYBACK_SAMPLE_RATE
+      ? resample(rawFloat32, PLAYBACK_SAMPLE_RATE, ctxRate)
+      : rawFloat32;
 
     // Push to ring buffer — overflow auto-drops oldest samples
     const dropped = this.ringBuffer.push(float32);
@@ -464,9 +460,6 @@ export class AudioEngine {
     this.drainRingBuffer();
   }
 
-  /**
-   * Drain consolidation-sized blocks from the ring buffer and schedule them.
-   */
   private drainRingBuffer() {
     if (!this.audioContext || !this.ringBuffer) return;
 
@@ -492,10 +485,6 @@ export class AudioEngine {
     this.scheduleBuffers();
   }
 
-  /**
-   * Flush remaining ring buffer samples with a fade-out.
-   * Called on silence timeout (no new audio for SILENCE_TIMEOUT_MS).
-   */
   private flushRingBuffer() {
     if (!this.audioContext || !this.ringBuffer || this.ringBuffer.length === 0) {
       this.checkPlaybackIdle();
@@ -724,6 +713,21 @@ function applyFadeOut(samples: Float32Array, fadeSamples: number): Float32Array 
   const len = out.length;
   for (let i = 0; i < fade; i++) {
     out[len - 1 - i] *= 0.5 * (1 - Math.cos(Math.PI * (i / fade)));
+  }
+  return out;
+}
+
+/**
+ * Convert raw PCM ArrayBuffer (16-bit signed LE) to Float32Array.
+ * Multiplies by reciprocal instead of dividing (faster on some engines).
+ */
+function convertPcmToFloat32(pcmData: ArrayBuffer): Float32Array {
+  const int16 = new Int16Array(pcmData);
+  const len = int16.length;
+  const out = new Float32Array(len);
+  const scale = 1 / 32768;
+  for (let i = 0; i < len; i++) {
+    out[i] = int16[i] * scale;
   }
   return out;
 }

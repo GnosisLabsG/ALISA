@@ -7,9 +7,12 @@
 //   - Tool call timeout with error fallback
 //   - GoAway proactive reconnection
 //   - Deferred idle: aiState stays "speaking" until audio fully drains
-//   - Visibility-aware: checks connection health when tab returns from
-//     background, triggers reconnect if socket died while hidden
+//   - Visibility-aware: checks connection health when tab returns
 //   - WebSocket health monitoring via client.isHealthy
+//
+// Performance features:
+//   - Deduped aiState: only triggers React re-render on actual change
+//   - Throttled micLevel: quantized to 0.05 steps (~8 re-renders/sec vs 60)
 
 "use client";
 
@@ -125,6 +128,17 @@ export function useLiveSession(): UseLiveSessionReturn {
   const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const whiteboardOpenRef = useRef(false);
 
+  // Ref-backed aiState: avoids redundant React re-renders.
+  // setAiState("speaking") is called on every audio chunk (~10/sec),
+  // but React only needs to know when the value actually CHANGES.
+  const aiStateRef = useRef<LiveSessionState["aiState"]>("idle");
+  const setAiStateDeduped = useCallback((next: LiveSessionState["aiState"]) => {
+    if (aiStateRef.current !== next) {
+      aiStateRef.current = next;
+      setAiState(next);
+    }
+  }, []);
+
   // Reconnection
   const reconnectAttemptRef = useRef(0);
   const isReconnectingRef = useRef(false);
@@ -140,6 +154,17 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // Deferred idle
   const turnCompleteRef = useRef(false);
+
+  // Throttled mic level: avoids 60fps React re-renders from VolumeMonitor.
+  // Quantize to steps of 0.05 so only visible changes trigger re-renders.
+  const lastMicLevelRef = useRef(0);
+  const setMicLevelThrottled = useCallback((raw: number) => {
+    const quantized = Math.round(raw * 20) / 20;
+    if (quantized !== lastMicLevelRef.current) {
+      lastMicLevelRef.current = quantized;
+      setMicLevel(quantized);
+    }
+  }, []);
 
   // Visibility-aware reconnection
   const visibilityHandlerRef = useRef<(() => void) | null>(null);
@@ -163,7 +188,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       volumeRef.current?.stop();
       if (uploadDismissTimerRef.current)
         clearTimeout(uploadDismissTimerRef.current);
-      // Remove visibility listener
       if (visibilityHandlerRef.current) {
         document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
         visibilityHandlerRef.current = null;
@@ -199,7 +223,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       if (!client) return;
 
       client.markToolCallPending();
-      setAiState("thinking");
+      setAiStateDeduped("thinking");
 
       try {
         await withTimeout(
@@ -223,7 +247,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         client.clearToolCallPending();
       }
     },
-    []
+    [setAiStateDeduped]
   );
 
   // -----------------------------------------------
@@ -674,7 +698,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           vol.start(
             audioRef.current.context,
             audioRef.current.micSourceNode,
-            setMicLevel
+            setMicLevelThrottled
           );
           volumeRef.current = vol;
         }
@@ -686,7 +710,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     } finally {
       goAwayReconnectRef.current = false;
     }
-  }, []);
+  }, [setMicLevelThrottled]);
 
   // -----------------------------------------------
   // Auto-reconnect
@@ -769,7 +793,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           vol.start(
             audioRef.current.context,
             audioRef.current.micSourceNode,
-            setMicLevel
+            setMicLevelThrottled
           );
           volumeRef.current = vol;
         }
@@ -783,7 +807,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         err
       );
     }
-  }, []);
+  }, [setMicLevelThrottled]);
 
   // -----------------------------------------------
   // Event handler
@@ -810,7 +834,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           if (isRetryable && !alreadyReconnecting) {
             attemptReconnect();
           } else if (!alreadyReconnecting) {
-            // Also trigger reconnect for health-check detected disconnects
             if (event.reason?.includes("health check") && !alreadyReconnecting) {
               attemptReconnect();
             } else {
@@ -822,7 +845,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "audio":
-          setAiState("speaking");
+          setAiStateDeduped("speaking");
           turnCompleteRef.current = false;
           audioRef.current?.playAudio(event.data);
           break;
@@ -834,7 +857,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "interrupted":
           turnCompleteRef.current = false;
           audioRef.current?.flush();
-          setAiState("idle");
+          setAiStateDeduped("idle");
           break;
 
         case "turn_complete":
@@ -842,7 +865,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             turnCompleteRef.current = true;
           } else {
             turnCompleteRef.current = false;
-            setAiState("idle");
+            setAiStateDeduped("idle");
           }
           break;
 
@@ -853,7 +876,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "tool_call_cancelled":
           clientRef.current?.forceResetToolCallState();
           turnCompleteRef.current = false;
-          setAiState("idle");
+          setAiStateDeduped("idle");
           break;
 
         case "go_away":
@@ -861,7 +884,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "error":
-          // Stale connection warnings from health check — attempt reconnect
           if (event.error.message.includes("stale") && !isReconnectingRef.current) {
             console.warn("[useLiveSession] Stale connection detected, reconnecting...");
             attemptReconnect();
@@ -875,7 +897,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
       }
     },
-    [handleToolCall, attemptReconnect, handleGoAwayReconnect]
+    [handleToolCall, attemptReconnect, handleGoAwayReconnect, setAiStateDeduped]
   );
 
   const handleEventRef = useRef(handleEvent);
@@ -885,14 +907,9 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // -----------------------------------------------
   // Visibility-aware health check
-  //
-  // When user returns to the tab after it was in background,
-  // verify the WebSocket is still alive. If not, trigger reconnect.
-  // This catches mobile scenarios where the OS killed the socket.
   // -----------------------------------------------
 
   const installVisibilityReconnect = useCallback(() => {
-    // Remove any existing handler
     if (visibilityHandlerRef.current) {
       document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
     }
@@ -904,7 +921,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       const client = clientRef.current;
       if (!client) return;
 
-      // Give the browser a moment to re-establish network
       setTimeout(() => {
         if (!client.isHealthy && !isReconnectingRef.current && statusRef.current === "connected") {
           console.warn("[useLiveSession] Tab visible — connection unhealthy, reconnecting...");
@@ -941,7 +957,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       audio.onPlaybackIdle = () => {
         if (turnCompleteRef.current) {
           turnCompleteRef.current = false;
-          setAiState("idle");
+          setAiStateDeduped("idle");
         }
       };
 
@@ -962,7 +978,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       setStatus("connecting");
       await client.connect();
 
-      // Install visibility-aware reconnection
       installVisibilityReconnect();
 
       client.sendText(
@@ -976,11 +991,11 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       if (audio.context && audio.micSourceNode) {
         const vol = new VolumeMonitor();
-        vol.start(audio.context, audio.micSourceNode, setMicLevel);
+        vol.start(audio.context, audio.micSourceNode, setMicLevelThrottled);
         volumeRef.current = vol;
       }
     },
-    [handleEvent, installVisibilityReconnect]
+    [handleEvent, installVisibilityReconnect, setAiStateDeduped, setMicLevelThrottled]
   );
 
   // --- Start session ---
@@ -1054,11 +1069,11 @@ export function useLiveSession(): UseLiveSessionReturn {
     audioRef.current = null;
     clientRef.current = null;
     sessionDataRef.current = null;
-    setAiState("idle");
+    setAiStateDeduped("idle");
     setMicLevel(0);
+    lastMicLevelRef.current = 0;
     hideUploadButtonRef.current();
 
-    // Remove visibility reconnect handler
     if (visibilityHandlerRef.current) {
       document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
       visibilityHandlerRef.current = null;
@@ -1074,7 +1089,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         console.warn("[useLiveSession] Cleanup failed:", err)
       );
     }
-  }, []);
+  }, [setAiStateDeduped]);
 
   const sendText = useCallback((text: string) => {
     clientRef.current?.sendText(text);

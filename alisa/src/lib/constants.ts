@@ -14,23 +14,20 @@ export const SCHEDULE_AHEAD_S = 0.1;
 export const FADE_SAMPLES = 24;
 export const JITTER_BUFFER_MS = 150;
 export const CONSOLIDATION_MS = 100;
-export const SILENCE_TIMEOUT_MS = 150;
+export const SILENCE_TIMEOUT_MS = 300;           // no new audio for this long → flush with fade-out
+                                                  // 300ms avoids false flushes during natural speech pauses
 export const LARGE_GAP_THRESHOLD_S = 0.2;
 export const SMALL_GAP_LEAD_S = 0.01;
 export const PLAYBACK_IDLE_TIMEOUT_MS = 5000;
 
 // Audio config — accumulator backpressure
-// Cap prevents unbounded memory growth if Gemini sends faster than playback.
-// 5 seconds of audio at 48kHz = ~240k samples — safe upper bound.
 export const MAX_ACCUMULATOR_MS = 5000;
 
 // Audio debug
 export const AUDIO_DEBUG = false;
 
 // WebSocket health monitoring
-// How often to check WebSocket readyState (ms)
 export const WS_HEALTH_INTERVAL_MS = 5000;
-// If no message received for this long during an active session, consider stale (ms)
 export const WS_STALE_TIMEOUT_MS = 30_000;
 
 // RAG config
