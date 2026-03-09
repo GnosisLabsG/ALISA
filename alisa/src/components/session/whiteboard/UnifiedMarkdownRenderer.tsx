@@ -140,9 +140,6 @@ function WhiteboardInputField({
   locked: boolean;
   onChange: (value: string) => void;
 }) {
-  // Since inputs live OUTSIDE ReactMarkdown's tree (as siblings),
-  // we can sync to parent on every keystroke without remount issues.
-  // This ensures the AI always sees the latest typed values.
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Auto-resize
@@ -237,23 +234,23 @@ function WhiteboardImage({ src, alt }: { src: string; alt: string }) {
   const [zoomed, setZoomed] = useState(false);
 
   return (
-    <div className="relative my-4">
+    <span className="block relative my-4">
       {status === "loading" && (
-        <div className="flex h-48 items-center justify-center rounded-xl bg-zinc-100 dark:bg-zinc-800">
-          <div className="h-8 w-8 animate-spin rounded-full border-2 border-zinc-300 border-t-blue-500" />
-        </div>
+        <span className="flex h-48 items-center justify-center rounded-xl bg-zinc-100 dark:bg-zinc-800">
+          <span className="block h-8 w-8 animate-spin rounded-full border-2 border-zinc-300 border-t-blue-500" />
+        </span>
       )}
 
       {status === "error" && (
-        <div className="flex h-48 flex-col items-center justify-center gap-2 rounded-xl bg-zinc-100 dark:bg-zinc-800">
+        <span className="flex h-48 flex-col items-center justify-center gap-2 rounded-xl bg-zinc-100 dark:bg-zinc-800">
           <ImageOff className="h-8 w-8 text-zinc-400" />
-          <p className="text-xs text-zinc-400">Failed to load image</p>
-        </div>
+          <span className="text-xs text-zinc-400">Failed to load image</span>
+        </span>
       )}
 
-      <div
+      <span
         className={cn(
-          "overflow-hidden rounded-xl transition-all duration-300",
+          "block overflow-hidden rounded-xl transition-all duration-300",
           zoomed ? "cursor-zoom-out" : "cursor-zoom-in",
           status !== "loaded" && "hidden"
         )}
@@ -269,7 +266,7 @@ function WhiteboardImage({ src, alt }: { src: string; alt: string }) {
             zoomed ? "max-h-none scale-100" : "max-h-[500px]"
           )}
         />
-      </div>
+      </span>
 
       {status === "loaded" && (
         <button
@@ -279,7 +276,7 @@ function WhiteboardImage({ src, alt }: { src: string; alt: string }) {
           {zoomed ? <ZoomOut className="h-3.5 w-3.5" /> : <ZoomIn className="h-3.5 w-3.5" />}
         </button>
       )}
-    </div>
+    </span>
   );
 }
 
@@ -314,6 +311,56 @@ function StepList({ children }: { children: React.ReactNode }) {
       })}
     </div>
   );
+}
+
+// -----------------------------------------------
+// Safe paragraph: renders as <div> when children
+// contain block-level elements (images, code, etc.)
+// to prevent <p> > <div> hydration errors.
+// -----------------------------------------------
+
+function hasBlockChildren(children: React.ReactNode): boolean {
+  if (!children) return false;
+
+  const childArray = Array.isArray(children) ? children : [children];
+
+  for (const child of childArray) {
+    if (!child || typeof child !== "object") continue;
+
+    // Check React elements
+    if ("type" in child) {
+      // Our custom components that render block-level elements
+      if (
+        child.type === WhiteboardImage ||
+        child.type === CodeBlock ||
+        child.type === StepList
+      ) {
+        return true;
+      }
+
+      // Native HTML block elements that might come through rehype-raw
+      if (
+        typeof child.type === "string" &&
+        ["div", "pre", "table", "ul", "ol", "blockquote", "hr", "figure"].includes(child.type)
+      ) {
+        return true;
+      }
+
+      // Recurse into children of wrapper elements
+      if ("props" in child && child.props?.children) {
+        if (hasBlockChildren(child.props.children)) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function SafeParagraph({ children }: { children?: React.ReactNode }) {
+  if (hasBlockChildren(children)) {
+    return <div className="my-2.5 leading-relaxed">{children}</div>;
+  }
+  return <p>{children}</p>;
 }
 
 // -----------------------------------------------
@@ -365,6 +412,10 @@ const markdownComponents = {
     if (!src) return null;
     return <WhiteboardImage src={src} alt={alt || ""} />;
   },
+
+  // Prevent <p> > <div> hydration errors when images or other
+  // block-level custom components end up inside a paragraph.
+  p: SafeParagraph,
 
   table({ children }: { children?: React.ReactNode }) {
     return (
