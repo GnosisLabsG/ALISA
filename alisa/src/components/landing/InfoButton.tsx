@@ -30,7 +30,7 @@ export function InfoButton() {
       </button>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="sm:max-w-lg rounded-3xl border-white/30 bg-white shadow-2xl [&>button]:hidden max-h-[90dvh] overflow-y-auto mx-4 sm:mx-auto">
+        <DialogContent className="sm:max-w-lg rounded-3xl border-white/30 bg-white shadow-2xl [&>button]:hidden max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <div className="mx-auto mb-3">
               {/* Icon with fog background */}
