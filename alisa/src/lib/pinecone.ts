@@ -70,10 +70,13 @@ export async function deleteNamespace(namespace: string): Promise<void> {
     await ns.deleteAll();
     console.log(`[pinecone] Deleted namespace: ${namespace}`);
   } catch (err: unknown) {
-    // Pinecone returns 404 if namespace is already empty — safe to ignore
-    const isPinecone404 =
-      err instanceof Error && err.constructor.name === "PineconeNotFoundError";
-    if (isPinecone404) {
+    // Pinecone returns 404 if namespace is already empty — safe to ignore.
+    // We check the message string because class names get minified by bundlers,
+    // so constructor.name === "PineconeNotFoundError" won't work in production.
+    const is404 =
+      err instanceof Error &&
+      (err.message?.includes("404") || err.message?.includes("not found"));
+    if (is404) {
       console.log(`[pinecone] Namespace already empty: ${namespace}`);
     } else {
       throw err;
