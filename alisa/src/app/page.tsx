@@ -448,7 +448,7 @@ export default function Page() {
         {/* Session controls — fade in below orb */}
         <div
           className={cn(
-            "mt-6 sm:mt-10 flex flex-col items-center gap-3 sm:gap-4",
+            "mt-10 sm:mt-13 flex flex-col items-center gap-3 sm:gap-4",
             "transition-all duration-300 delay-150",
             showCenterOrb
               ? "opacity-100 translate-y-0"
