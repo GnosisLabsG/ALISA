@@ -1,3 +1,5 @@
+// alisa/src/components/landing/StartButton.tsx
+
 "use client";
 
 import { Loader2 } from "lucide-react";
@@ -39,15 +41,16 @@ export function StartButton({ state, onClick, disabled }: StartButtonProps) {
           onClick={onClick}
           disabled={disabled || isLoading}
           className={cn(
-            "group relative flex h-52 w-52 items-center justify-center rounded-full cursor-pointer",
+            "group relative flex items-center justify-center rounded-full cursor-pointer",
+            // Responsive sizing: 160px on mobile, 208px on sm+
+            "h-40 w-40 sm:h-52 sm:w-52",
             "border border-white/50 overflow-hidden",
             "transition-all duration-300",
             "hover:scale-105",
             "active:scale-100",
             "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:scale-100",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400/50",
-            state === "ready" &&
-              "ring-2 ring-violet-400/40"
+            state === "ready" && "ring-2 ring-violet-400/40"
           )}
           style={{ boxShadow: "rgba(0, 0, 0, 0.1) 0px 10px 50px" }}
         >
@@ -80,14 +83,13 @@ export function StartButton({ state, onClick, disabled }: StartButtonProps) {
           {/* Label */}
           <div className="relative z-10 flex flex-col items-center gap-1">
             {isLoading && (
-              <Loader2 className="h-6 w-6 animate-spin text-violet-500" />
+              <Loader2 className="h-5 w-5 sm:h-6 sm:w-6 animate-spin text-violet-500" />
             )}
             <span
               className={cn(
                 "font-semibold text-zinc-700",
-                isLoading ? "text-sm" : ""
+                isLoading ? "text-xs sm:text-sm" : "text-[30px] sm:text-[38px]"
               )}
-              style={!isLoading ? { fontSize: "38px" } : undefined}
             >
               {labels[state]}
             </span>

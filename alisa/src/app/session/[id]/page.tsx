@@ -1,4 +1,4 @@
-// src/app/session/[id]/page.tsx
+// alisa/src/app/session/[id]/page.tsx
 
 "use client";
 
@@ -176,7 +176,7 @@ export default function SessionPage() {
         {/* Voice area */}
         <div
           className={cn(
-            "flex flex-1 flex-col items-center justify-center gap-10 transition-all duration-500",
+            "flex flex-1 flex-col items-center justify-center gap-6 sm:gap-10 transition-all duration-500",
             whiteboardVisible && "sm:flex-none sm:w-1/3 sm:min-w-[280px]"
           )}
         >
@@ -186,7 +186,7 @@ export default function SessionPage() {
             compact={whiteboardVisible}
           />
 
-          <div className="flex flex-col items-center gap-4">
+          <div className="flex flex-col items-center gap-3 sm:gap-4">
             <SessionControls
               onEnd={handleEnd}
               whiteboardVisible={whiteboardVisible}
@@ -233,7 +233,7 @@ export default function SessionPage() {
                 </button>
               </div>
             </div>
-            <div className="flex-1 overflow-auto p-6">
+            <div className="flex-1 overflow-auto p-4 sm:p-6">
               <Whiteboard
                 items={session.whiteboard}
                 onRemoveItem={session.removeWhiteboardItem}
@@ -275,7 +275,7 @@ export default function SessionPage() {
                   </button>
                 </div>
               </div>
-              <div className="overflow-auto p-5" style={{ maxHeight: "calc(70dvh - 49px)" }}>
+              <div className="overflow-auto p-4 sm:p-5" style={{ maxHeight: "calc(70dvh - 49px)" }}>
                 <Whiteboard
                   items={session.whiteboard}
                   onRemoveItem={session.removeWhiteboardItem}
@@ -290,8 +290,8 @@ export default function SessionPage() {
 
       {/* Camera UI overlay */}
       {session.showCameraUI && (
-        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm">
-          <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-zinc-900">
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 sm:p-6 shadow-xl dark:bg-zinc-900">
             <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
               {session.cameraUIMessage}
             </p>
@@ -356,16 +356,16 @@ function InlineUploadButton({
 
   return (
     <div className="animate-in fade-in slide-in-from-bottom-3 duration-300">
-      <div className="flex items-center gap-2 rounded-2xl border border-zinc-200 bg-white px-4 py-3 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-        <p className="text-xs text-zinc-500 max-w-[160px]">{message}</p>
+      <div className="flex items-center gap-2 rounded-2xl border border-zinc-200 bg-white px-3 sm:px-4 py-2.5 sm:py-3 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+        <p className="text-[11px] sm:text-xs text-zinc-500 max-w-[120px] sm:max-w-[160px]">{message}</p>
 
         <label
           className={cn(
-            "flex cursor-pointer items-center gap-2 rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600",
+            "flex cursor-pointer items-center gap-1.5 sm:gap-2 rounded-xl bg-blue-500 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-blue-600",
             disabled && "pointer-events-none opacity-50"
           )}
         >
-          <Upload className="h-4 w-4" />
+          <Upload className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
           Upload
           <input
             type="file"
@@ -406,15 +406,15 @@ function UploadProgressToast({
   const isActive = status === "uploading" || status === "converting" || status === "indexing";
 
   return (
-    <div className="absolute left-1/2 top-14 z-30 -translate-x-1/2 animate-in fade-in slide-in-from-top-2 duration-200">
-      <div className="flex items-center gap-2.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+    <div className="absolute left-1/2 top-14 z-30 -translate-x-1/2 animate-in fade-in slide-in-from-top-2 duration-200 px-4 w-full max-w-sm sm:w-auto sm:max-w-none sm:px-0">
+      <div className="flex items-center gap-2.5 rounded-xl border border-zinc-200 bg-white px-3 sm:px-4 py-2 sm:py-2.5 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
         {isActive && <Loader2 className="h-4 w-4 animate-spin text-blue-500" />}
         {status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
         {status === "error" && <AlertCircle className="h-4 w-4 text-red-500" />}
         <div className="flex flex-col">
-          <span className={cn("text-sm font-medium", cfg.color)}>{cfg.label}</span>
+          <span className={cn("text-xs sm:text-sm font-medium", cfg.color)}>{cfg.label}</span>
           {status === "error" && error && (
-            <span className="text-xs text-red-400">{error}</span>
+            <span className="text-[10px] sm:text-xs text-red-400">{error}</span>
           )}
         </div>
         {!isActive && (

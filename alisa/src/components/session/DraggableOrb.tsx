@@ -1,8 +1,9 @@
-// src/components/session/DraggableOrb.tsx
+// alisa/src/components/session/DraggableOrb.tsx
 //
 // Minimal draggable orb that floats over the whiteboard.
 // Tap to reveal radial action buttons; tap again or pick an action to dismiss.
 // No card, no container — just the orb and its expanding menu.
+// Responsive: clamps position on resize/orientation change.
 
 "use client";
 
@@ -44,6 +45,14 @@ function getTransform(angle: number, distance: number, open: boolean) {
   return `translate(${x}px, ${y}px) scale(1)`;
 }
 
+/** Clamp a point within viewport bounds with padding */
+function clampToViewport(x: number, y: number, pad = 40) {
+  return {
+    x: Math.max(pad, Math.min(window.innerWidth - pad, x)),
+    y: Math.max(pad, Math.min(window.innerHeight - pad, y)),
+  };
+}
+
 export function DraggableOrb({
   aiState,
   micLevel,
@@ -66,6 +75,23 @@ export function DraggableOrb({
       x: window.innerWidth - 120,
       y: window.innerHeight - 120,
     });
+  }, []);
+
+  // Clamp position when viewport resizes or orientation changes
+  useEffect(() => {
+    const handleResize = () => {
+      setPos((prev) => {
+        if (!prev) return prev;
+        return clampToViewport(prev.x, prev.y);
+      });
+    };
+
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("orientationchange", handleResize);
+    return () => {
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("orientationchange", handleResize);
+    };
   }, []);
 
   // Auto-open menu when upload button appears
@@ -100,10 +126,11 @@ export function DraggableOrb({
     if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
       didDrag.current = true;
     }
-    setPos({
-      x: Math.max(40, Math.min(window.innerWidth - 40, dragStart.current.origX + dx)),
-      y: Math.max(40, Math.min(window.innerHeight - 40, dragStart.current.origY + dy)),
-    });
+    const clamped = clampToViewport(
+      dragStart.current.origX + dx,
+      dragStart.current.origY + dy
+    );
+    setPos(clamped);
   }, []);
 
   const onPointerUp = useCallback(() => {

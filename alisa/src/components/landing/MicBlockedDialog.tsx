@@ -1,3 +1,5 @@
+// alisa/src/components/landing/MicBlockedDialog.tsx
+
 "use client";
 
 import {
@@ -22,11 +24,11 @@ export function MicBlockedDialog({
 }: MicBlockedDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-sm rounded-3xl border-white/30 bg-white shadow-2xl [&>button]:hidden">
+      <DialogContent className="sm:max-w-sm rounded-3xl border-white/30 bg-white shadow-2xl [&>button]:hidden mx-4 sm:mx-auto">
         <DialogHeader>
           <div className="mx-auto mb-3">
             {/* Icon with fog background */}
-            <div className="relative flex h-16 w-16 items-center justify-center overflow-hidden rounded-full">
+            <div className="relative flex h-14 w-14 sm:h-16 sm:w-16 items-center justify-center overflow-hidden rounded-full">
               <div
                 className="absolute inset-0"
                 style={{
@@ -38,13 +40,13 @@ export function MicBlockedDialog({
                 }}
               />
               <div className="absolute inset-0 bg-white/15 backdrop-blur-[2px]" />
-              <MicOff className="relative z-10 h-7 w-7 text-white/90" />
+              <MicOff className="relative z-10 h-6 w-6 sm:h-7 sm:w-7 text-white/90" />
             </div>
           </div>
-          <DialogTitle className="text-center text-zinc-800">
+          <DialogTitle className="text-center text-zinc-800 text-base sm:text-lg">
             Microphone Required
           </DialogTitle>
-          <DialogDescription className="text-center text-zinc-500">
+          <DialogDescription className="text-center text-zinc-500 text-sm">
             {reason}
           </DialogDescription>
         </DialogHeader>

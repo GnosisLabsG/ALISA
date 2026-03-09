@@ -1,4 +1,4 @@
-// src/components/landing/InfoButton.tsx
+// alisa/src/components/landing/InfoButton.tsx
 
 "use client";
 
@@ -17,16 +17,20 @@ export function InfoButton() {
 
   return (
     <>
+      {/* 
+        Positioned top-right on mobile to avoid overlapping the document slider tray.
+        Bottom-right on sm+ where there's more space.
+      */}
       <button
         onClick={() => setOpen(true)}
-        className="cursor-pointer fixed bottom-5 right-5 z-20 flex h-10 w-10 items-center justify-center rounded-full border border-white/40 bg-white/30 text-zinc-500 shadow-lg backdrop-blur-sm transition-all hover:bg-white/50 hover:text-zinc-700 hover:scale-105 active:scale-95"
+        className="cursor-pointer fixed top-4 right-4 sm:top-auto sm:bottom-5 sm:right-5 z-20 flex h-10 w-10 items-center justify-center rounded-full border border-white/40 bg-white/30 text-zinc-500 shadow-lg backdrop-blur-sm transition-all hover:bg-white/50 hover:text-zinc-700 hover:scale-105 active:scale-95"
         title="About ALISA"
       >
         <HelpCircle className="h-5 w-5" />
       </button>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="sm:max-w-lg rounded-3xl border-white/30 bg-white shadow-2xl [&>button]:hidden">
+        <DialogContent className="sm:max-w-lg rounded-3xl border-white/30 bg-white shadow-2xl [&>button]:hidden max-h-[90dvh] overflow-y-auto mx-4 sm:mx-auto">
           <DialogHeader>
             <div className="mx-auto mb-3">
               {/* Icon with fog background */}

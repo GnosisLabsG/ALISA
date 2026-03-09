@@ -1,3 +1,5 @@
+/* alisa/src/app/globals.css */
+
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
@@ -123,6 +125,15 @@
   body {
     @apply bg-background text-foreground;
   }
+}
+
+/* Hide scrollbar utility — used for horizontal document slider on mobile */
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
 }
 
 @keyframes soundBar {

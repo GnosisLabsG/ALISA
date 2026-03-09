@@ -1,4 +1,4 @@
-// src/components/session/VoiceOrb.tsx
+// alisa/src/components/session/VoiceOrb.tsx
 //
 // Animated orb that represents the AI during a live session.
 // Uses the same fog gradient aesthetic as the StartButton so the
@@ -9,6 +9,8 @@
 // - Speaking: pulses with intensified fog + sound bars
 // - Thinking: rotating ring + bouncing dots
 // - micLevel drives a subtle ring when user talks
+//
+// Responsive: smaller on mobile, full size on sm+.
 
 "use client";
 
@@ -29,7 +31,9 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
     <div
       className={cn(
         "relative flex items-center justify-center transition-all duration-500",
-        compact ? "h-28 w-28" : "h-52 w-52"
+        compact
+          ? "h-28 w-28"
+          : "h-36 w-36 sm:h-52 sm:w-52" // smaller on mobile, full on desktop
       )}
     >
       {/* Mic level ring */}
@@ -72,7 +76,9 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
         className={cn(
           "relative flex items-center justify-center rounded-full overflow-hidden",
           "border border-white/50 transition-all duration-300",
-          compact ? "h-24 w-24" : "h-44 w-44",
+          compact
+            ? "h-24 w-24"
+            : "h-32 w-32 sm:h-44 sm:w-44", // responsive inner orb
           aiState === "speaking" && "scale-105",
         )}
         style={{ boxShadow: "rgba(0, 0, 0, 0.1) 0px 10px 50px" }}
