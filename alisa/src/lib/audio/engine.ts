@@ -12,12 +12,20 @@
 //   7. Ring buffer auto-drops oldest samples on overflow (backpressure)
 //
 // Reliability:
-//   - latencyHint: "playback" for consistent scheduling on mobile
+//   - latencyHint: "interactive" for low-latency bidirectional audio
 //   - Page Visibility API: mic muted when tab hidden, resumed on return
 //   - iOS AudioContext unlock via user gesture listeners
 //   - ScriptProcessorNode fallback if AudioWorklet fails
+//   - Worklet health check: auto-fallback to ScriptProcessor if worklet
+//     doesn't produce data within WORKLET_HEALTH_TIMEOUT_MS
 //   - Capture gating: mic frames silently dropped during AI playback
 //     to prevent echo from triggering false barge-ins
+//
+// Cross-browser fixes:
+//   - AudioWorkletNode output connected to destination via silent GainNode
+//     (Chrome/Safari optimize away disconnected nodes, killing process())
+//   - Defensive AudioContext.resume() with retry for Safari
+//   - webkitAudioContext fallback for older Safari
 
 import {
   MIC_SAMPLE_RATE,
@@ -39,6 +47,10 @@ type AudioChunkHandler = (base64: string) => void;
 
 const SCRIPT_PROCESSOR_BUFFER = 4096;
 
+// Time to wait for the worklet to produce its first message.
+// If no message arrives, fall back to ScriptProcessor.
+const WORKLET_HEALTH_TIMEOUT_MS = 3000;
+
 // -----------------------------------------------
 // Debug logger
 // -----------------------------------------------
@@ -59,6 +71,10 @@ export class AudioEngine {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private onAudioChunk: AudioChunkHandler | null = null;
   private _useWorklet = true;
+
+  // Silent gain node — routes worklet output to destination at zero volume.
+  // Required for Chrome/Safari which optimize away disconnected nodes.
+  private silentGainNode: GainNode | null = null;
 
   // ScriptProcessor fallback
   private _spBuffer: number[] = [];
@@ -82,11 +98,12 @@ export class AudioEngine {
   private _playbackIdleFired = true;
 
   // --- Capture gating ---
-  // When true, mic audio frames are silently dropped (not sent to callback).
-  // The mic stream stays alive so VolumeMonitor still works.
-  // Used to prevent echo from AI playback triggering false barge-ins.
   private _captureGated = false;
   private _gatedFrameCount = 0;
+
+  // --- Worklet health check ---
+  private _workletHealthTimer: ReturnType<typeof setTimeout> | null = null;
+  private _workletReceivedData = false;
 
   // --- Stats ---
   private _chunksReceived = 0;
@@ -194,8 +211,8 @@ export class AudioEngine {
   async init() {
     const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-    // "playback" hint = larger internal buffers = fewer glitches on mobile
-    this.audioContext = new Ctx({ latencyHint: "playback" });
+    // "interactive" hint = low-latency bidirectional audio (better for mic capture)
+    this.audioContext = new Ctx({ latencyHint: "interactive" });
 
     // Create ring buffer sized to MAX_ACCUMULATOR_MS at context sample rate
     const ringCapacity = Math.floor(
@@ -311,13 +328,16 @@ export class AudioEngine {
   }
 
   // =================================================================
-  // Mic Capture
+  // Defensive AudioContext resume
   // =================================================================
 
-  async startMic(onChunk: AudioChunkHandler) {
-    if (!this.audioContext) throw new Error("AudioEngine not initialized");
-
-    this.onAudioChunk = onChunk;
+  /**
+   * Ensure the AudioContext is in "running" state.
+   * Safari is especially strict about requiring user gestures and
+   * may not resume on the first attempt.
+   */
+  private async ensureContextRunning(): Promise<void> {
+    if (!this.audioContext) return;
 
     if (this.audioContext.state === "suspended") {
       try {
@@ -329,6 +349,31 @@ export class AudioEngine {
         console.warn("[AudioEngine] Failed to resume context:", err);
       }
     }
+
+    // Safari sometimes needs a tick before it actually transitions
+    if (this.audioContext.state !== "running") {
+      await new Promise((r) => setTimeout(r, 100));
+      try {
+        await this.audioContext.resume();
+        console.log(
+          `[AudioEngine] Context resumed (retry), state: ${this.audioContext.state}`
+        );
+      } catch {
+        // Best effort — continue anyway
+      }
+    }
+  }
+
+  // =================================================================
+  // Mic Capture
+  // =================================================================
+
+  async startMic(onChunk: AudioChunkHandler) {
+    if (!this.audioContext) throw new Error("AudioEngine not initialized");
+
+    this.onAudioChunk = onChunk;
+
+    await this.ensureContextRunning();
 
     this.micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -370,6 +415,8 @@ export class AudioEngine {
   private startWorkletCapture() {
     if (!this.audioContext || !this.micSource) return;
 
+    this._workletReceivedData = false;
+
     this.micNode = new AudioWorkletNode(
       this.audioContext,
       "audio-capture-processor"
@@ -377,6 +424,13 @@ export class AudioEngine {
 
     (this.micNode as AudioWorkletNode).port.onmessage = (e) => {
       if (e.data.type === "audio" && this.onAudioChunk) {
+        // Mark that the worklet is alive and producing data
+        if (!this._workletReceivedData) {
+          this._workletReceivedData = true;
+          this.clearWorkletHealthTimer();
+          console.log("[AudioEngine] Worklet health check passed — receiving audio data");
+        }
+
         // Gate check: silently drop frames during AI playback
         if (this._captureGated) {
           this._gatedFrameCount++;
@@ -388,8 +442,64 @@ export class AudioEngine {
     };
 
     this.micSource.connect(this.micNode);
-    this.micNode.connect(this.audioContext.createGain());
-    console.log("[AudioEngine] Worklet capture started");
+
+    // FIX: Connect worklet output to destination via a silent GainNode.
+    // Chrome and Safari optimize away nodes whose output doesn't reach
+    // the destination — they stop calling process() entirely.
+    // Routing through a zero-gain node keeps the worklet alive without
+    // producing audible output.
+    this.silentGainNode = this.audioContext.createGain();
+    this.silentGainNode.gain.value = 0;
+    this.micNode.connect(this.silentGainNode);
+    this.silentGainNode.connect(this.audioContext.destination);
+
+    console.log("[AudioEngine] Worklet capture started (output → silent gain → destination)");
+
+    // Start health check timer — if worklet doesn't produce data
+    // within the timeout, fall back to ScriptProcessor
+    this.startWorkletHealthCheck();
+  }
+
+  /**
+   * Start a timer that monitors whether the worklet is producing data.
+   * If no data arrives within WORKLET_HEALTH_TIMEOUT_MS, tear down
+   * the worklet and fall back to ScriptProcessor.
+   */
+  private startWorkletHealthCheck() {
+    this.clearWorkletHealthTimer();
+
+    this._workletHealthTimer = setTimeout(() => {
+      if (!this._workletReceivedData && this._isMicActive) {
+        console.warn(
+          `[AudioEngine] Worklet produced no data in ${WORKLET_HEALTH_TIMEOUT_MS}ms — falling back to ScriptProcessor`
+        );
+        this.teardownWorkletCapture();
+        this.startScriptProcessorCapture();
+      }
+    }, WORKLET_HEALTH_TIMEOUT_MS);
+  }
+
+  private clearWorkletHealthTimer() {
+    if (this._workletHealthTimer) {
+      clearTimeout(this._workletHealthTimer);
+      this._workletHealthTimer = null;
+    }
+  }
+
+  /**
+   * Tear down the worklet capture path without stopping the mic stream.
+   * Used when falling back to ScriptProcessor mid-session.
+   */
+  private teardownWorkletCapture() {
+    if (this.micNode) {
+      this.micNode.disconnect();
+      this.micNode = null;
+    }
+    if (this.silentGainNode) {
+      this.silentGainNode.disconnect();
+      this.silentGainNode = null;
+    }
+    // micSource stays alive — ScriptProcessor will reconnect to it
   }
 
   private startScriptProcessorCapture() {
@@ -437,9 +547,14 @@ export class AudioEngine {
   }
 
   stopMic() {
+    this.clearWorkletHealthTimer();
     this.micNode?.disconnect();
     this.micSource?.disconnect();
     this.micStream?.getTracks().forEach((t) => t.stop());
+    if (this.silentGainNode) {
+      this.silentGainNode.disconnect();
+      this.silentGainNode = null;
+    }
     this.micNode = null;
     this.micSource = null;
     this.micStream = null;
@@ -449,6 +564,7 @@ export class AudioEngine {
     this._captureGated = false;
     this._gatedFrameCount = 0;
     this._spBuffer = [];
+    this._workletReceivedData = false;
   }
 
   // =================================================================
