@@ -1,4 +1,16 @@
 // src/lib/gemini/client.ts
+//
+// Low-level WebSocket client for Gemini Live API.
+//
+// Key reliability features:
+//   - Audio gating: mic audio is silently dropped while a tool call
+//     is pending. Gemini rejects realtimeInput during that window
+//     and responds with a 1008 policy violation if it receives any.
+//   - Message queuing: sendText() calls during a pending tool call
+//     are buffered and flushed after the tool response is sent.
+//   - GoAway handling: the server sends a goAway message before
+//     the 10-min connection limit; we surface it so the session
+//     layer can reconnect proactively.
 
 import type {
   GeminiLiveConfig,
@@ -15,20 +27,11 @@ type EventHandler = (event: GeminiLiveEvent) => void;
 
 const WS_BASE = "wss://generativelanguage.googleapis.com";
 
-/**
- * Low-level WebSocket client for Gemini Live API.
- * Handles connection, message framing, and event dispatch.
- *
- * Supports both API key (free plan) and ephemeral token (paid plan) auth.
- * Supports session resumption via resumption handles.
- *
- * Usage:
- *   const client = new GeminiLiveClient(config);
- *   client.on(event => { ... });
- *   await client.connect();
- *   client.sendAudio(base64data);
- *   client.disconnect();
- */
+// Context window compression config — keeps sessions alive longer.
+// Trigger at 100k tokens, compress down to 50k.
+const COMPRESSION_TRIGGER_TOKENS = 100_000;
+const COMPRESSION_TARGET_TOKENS = 50_000;
+
 export class GeminiLiveClient {
   private ws: WebSocket | null = null;
   private config: GeminiLiveConfig;
@@ -38,6 +41,13 @@ export class GeminiLiveClient {
   private _lastCloseCode: number | null = null;
   private _lastCloseReason: string | null = null;
 
+  // --- Tool call gating state ---
+  // Counter instead of boolean — supports multiple concurrent tool calls.
+  // Audio stays gated until ALL pending tool calls have resolved.
+  private _toolCallCount = 0;
+  private _pendingMessages: unknown[] = [];
+  private _audioDropCount = 0;
+
   constructor(config: GeminiLiveConfig) {
     this.config = config;
   }
@@ -46,19 +56,21 @@ export class GeminiLiveClient {
     return this._isConnected;
   }
 
-  /** The most recent resumption handle from the server. */
   get resumptionHandle() {
     return this._resumptionHandle;
   }
 
-  /** The WebSocket close code from the last disconnect. */
   get lastCloseCode() {
     return this._lastCloseCode;
   }
 
-  /** The WebSocket close reason from the last disconnect. */
   get lastCloseReason() {
     return this._lastCloseReason;
+  }
+
+  /** Whether any tool call is currently being processed. */
+  get toolCallPending() {
+    return this._toolCallCount > 0;
   }
 
   // --- Event system ---
@@ -80,15 +92,15 @@ export class GeminiLiveClient {
 
   // --- Connection ---
 
-  /**
-   * Connect to Gemini Live API.
-   * @param resumptionHandle - Optional handle to resume a previous session.
-   */
   async connect(resumptionHandle?: string): Promise<void> {
-    // Store the handle if provided (for use in sendSetup)
     if (resumptionHandle) {
       this._resumptionHandle = resumptionHandle;
     }
+
+    // Reset gating state on new connection
+    this._toolCallCount = 0;
+    this._pendingMessages = [];
+    this._audioDropCount = 0;
 
     return new Promise((resolve, reject) => {
       const wsUrl = `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent?key=${this.config.apiKey}`;
@@ -111,6 +123,7 @@ export class GeminiLiveClient {
 
       this.ws.onclose = (e) => {
         this._isConnected = false;
+        this.forceResetToolCallState();
         this._lastCloseCode = e.code;
         this._lastCloseReason = e.reason || "Connection closed";
         this.emit({
@@ -127,10 +140,70 @@ export class GeminiLiveClient {
       this.ws.close();
       this.ws = null;
       this._isConnected = false;
+      this.forceResetToolCallState();
     }
   }
 
-  // --- Send the initial setup message ---
+  // --- Tool call gating ---
+
+  /**
+   * Mark that a tool call is being processed. Increments the counter.
+   * While any tool calls are pending:
+   *   - sendAudio() calls are silently dropped (prevents 1008 crashes)
+   *   - sendText() calls are queued and flushed after ALL resolve
+   */
+  markToolCallPending() {
+    this._toolCallCount++;
+    if (this._toolCallCount === 1) {
+      this._audioDropCount = 0;
+      console.log("[GeminiLive] Tool call pending — gating audio input");
+    }
+  }
+
+  /**
+   * Decrement the tool call counter. When it reaches zero,
+   * flush any queued messages and re-enable audio.
+   * Call this AFTER sendToolResponse().
+   */
+  clearToolCallPending() {
+    this._toolCallCount = Math.max(0, this._toolCallCount - 1);
+
+    if (this._toolCallCount === 0) {
+      if (this._audioDropCount > 0) {
+        console.log(
+          `[GeminiLive] All tool calls resolved — dropped ${this._audioDropCount} audio frames`
+        );
+      }
+      this._audioDropCount = 0;
+
+      // Flush queued messages
+      if (this._pendingMessages.length > 0) {
+        console.log(
+          `[GeminiLive] Flushing ${this._pendingMessages.length} queued message(s)`
+        );
+        for (const msg of this._pendingMessages) {
+          this.send(msg);
+        }
+        this._pendingMessages = [];
+      }
+    } else {
+      console.log(
+        `[GeminiLive] Tool call resolved, ${this._toolCallCount} still pending`
+      );
+    }
+  }
+
+  /**
+   * Force-clear all pending tool calls. Used when Gemini cancels
+   * tool calls (e.g. user interrupted) or on disconnect.
+   */
+  forceResetToolCallState() {
+    this._toolCallCount = 0;
+    this._audioDropCount = 0;
+    this._pendingMessages = [];
+  }
+
+  // --- Setup message ---
 
   private sendSetup(resumptionHandle?: string) {
     const setup: SetupMessage = {
@@ -143,10 +216,16 @@ export class GeminiLiveClient {
         sessionResumption: resumptionHandle
           ? { handle: resumptionHandle }
           : {},
+        // Enable context window compression for longer sessions
+        contextWindowCompression: {
+          triggerTokens: COMPRESSION_TRIGGER_TOKENS,
+          slidingWindow: {
+            targetTokens: COMPRESSION_TARGET_TOKENS,
+          },
+        },
       },
     };
 
-    // Voice config
     if (this.config.voice) {
       setup.setup.generationConfig.speechConfig = {
         voiceConfig: {
@@ -155,14 +234,12 @@ export class GeminiLiveClient {
       };
     }
 
-    // System instruction
     if (this.config.systemInstruction) {
       setup.setup.systemInstruction = {
         parts: [{ text: this.config.systemInstruction }],
       };
     }
 
-    // Tools
     if (this.config.tools?.length) {
       setup.setup.tools = this.config.tools;
     }
@@ -209,6 +286,18 @@ export class GeminiLiveClient {
       return;
     }
 
+    // GoAway — server is about to close the connection
+    if (msg.goAway) {
+      console.warn(
+        `[GeminiLive] GoAway received — connection closing in ${msg.goAway.timeLeft}`
+      );
+      this.emit({
+        type: "go_away",
+        timeLeft: msg.goAway.timeLeft,
+      });
+      // Don't return — there may be other fields in the same message
+    }
+
     // Session resumption
     if (msg.sessionResumptionUpdate?.newHandle) {
       this._resumptionHandle = msg.sessionResumptionUpdate.newHandle;
@@ -251,7 +340,6 @@ export class GeminiLiveClient {
 
       if (sc.modelTurn?.parts) {
         for (const part of sc.modelTurn.parts) {
-          // Audio data
           if (part.inlineData?.data) {
             const binary = atob(part.inlineData.data);
             const buf = new ArrayBuffer(binary.length);
@@ -262,7 +350,6 @@ export class GeminiLiveClient {
             this.emit({ type: "audio", data: buf });
           }
 
-          // Text content
           if (part.text) {
             this.emit({ type: "text", text: part.text });
           }
@@ -279,9 +366,14 @@ export class GeminiLiveClient {
 
   /**
    * Send raw PCM audio data as base64.
-   * Audio must be 16-bit PCM, 16kHz, mono.
+   * GATED: silently dropped while a tool call is pending.
    */
   sendAudio(base64Data: string) {
+    if (this.toolCallPending) {
+      this._audioDropCount++;
+      return; // Drop audio — Gemini rejects realtimeInput during tool calls
+    }
+
     const msg: RealtimeInputMessage = {
       realtimeInput: {
         mediaChunks: [
@@ -297,7 +389,8 @@ export class GeminiLiveClient {
 
   /**
    * Send a text message as user input.
-   * Use for system notifications (e.g., "document uploaded") or text chat.
+   * QUEUED: if a tool call is pending, the message is buffered
+   * and sent after the tool response.
    */
   sendText(text: string, role: "user" | "model" = "user") {
     const msg: ClientContentMessage = {
@@ -306,11 +399,21 @@ export class GeminiLiveClient {
         turnComplete: true,
       },
     };
+
+    if (this.toolCallPending) {
+      console.log(
+        `[GeminiLive] Queuing sendText during tool call: "${text.slice(0, 60)}..."`
+      );
+      this._pendingMessages.push(msg);
+      return;
+    }
+
     this.send(msg);
   }
 
   /**
    * Send a function response back to Gemini after handling a tool call.
+   * NOT gated — this is what Gemini is waiting for.
    */
   sendToolResponse(
     id: string,
@@ -326,10 +429,8 @@ export class GeminiLiveClient {
   }
 
   /**
-   * Send an image as user input (e.g., photo of a math problem).
-   * @param base64Data - Base64-encoded image data
-   * @param mimeType - e.g., "image/jpeg", "image/png"
-   * @param text - Optional accompanying text message
+   * Send an image as user input.
+   * QUEUED: if a tool call is pending, buffered until after.
    */
   sendImage(base64Data: string, mimeType: string, text?: string) {
     const parts: ClientContentMessage["clientContent"]["turns"][0]["parts"] = [
@@ -343,6 +444,13 @@ export class GeminiLiveClient {
         turnComplete: true,
       },
     };
+
+    if (this.toolCallPending) {
+      console.log("[GeminiLive] Queuing sendImage during tool call");
+      this._pendingMessages.push(msg);
+      return;
+    }
+
     this.send(msg);
   }
 

@@ -10,13 +10,16 @@ export const MIC_SAMPLE_RATE = 16000;
 export const PLAYBACK_SAMPLE_RATE = 24000;
 
 // RAG config
-export const PRELOAD_CHUNK_COUNT = 20;
+export const PRELOAD_CHUNK_COUNT = 10; // Reduced from 20 to save context window
 export const SEARCH_CHUNK_COUNT = 5;
 
-// Auto-reconnect on 1008/1011
+// Auto-reconnect on 1008/1011 + normal closure
 export const MAX_RECONNECT_ATTEMPTS = 3;
 export const RECONNECT_BASE_DELAY_MS = 1000;
-export const RECONNECT_CODES = [1008, 1011];
+export const RECONNECT_CODES = [1000, 1008, 1011];
+
+// Tool call safety
+export const TOOL_CALL_TIMEOUT_MS = 15_000; // 15s max per tool call
 
 // Document upload
 export const SUPABASE_BUCKET = "documents";

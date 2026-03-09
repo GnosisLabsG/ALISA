@@ -1,4 +1,17 @@
 // src/hooks/useLiveSession.ts
+//
+// Core session hook for managing the Gemini Live connection.
+//
+// Reliability improvements:
+//   - Audio gating: client.markToolCallPending() silences mic input
+//     during tool processing, preventing 1008 policy violations.
+//   - Tool call timeout: every tool call is wrapped in a race against
+//     TOOL_CALL_TIMEOUT_MS. If it exceeds the limit an error response
+//     is sent to Gemini so the session never hangs.
+//   - GoAway handling: proactive reconnection when the server warns
+//     the 10-min connection limit is approaching.
+//   - Error boundaries: unhandled throws inside tool handlers are
+//     caught and surfaced to Gemini as error responses.
 
 "use client";
 
@@ -18,10 +31,12 @@ import {
   MAX_RECONNECT_ATTEMPTS,
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_CODES,
+  TOOL_CALL_TIMEOUT_MS,
 } from "@/lib/constants";
 
-// --- Whiteboard serializer ---
-// Includes item IDs for edit/remove, and input values when present
+// -----------------------------------------------
+// Whiteboard serializer
+// -----------------------------------------------
 
 function serializeWhiteboard(items: WhiteboardItem[]): string {
   if (items.length === 0) return "The whiteboard is empty.";
@@ -39,19 +54,18 @@ function serializeWhiteboard(items: WhiteboardItem[]): string {
         body = item.content;
       }
 
-      // Append input values if any exist
       const inputs = item.inputs;
       if (inputs && Object.keys(inputs).length > 0) {
         const locked = item.locked ? " (LOCKED)" : " (editable)";
         const inputLines = Object.entries(inputs)
-          .map(([inputId, value]) =>
-            `  - Input "${inputId}": "${value || "(empty)"}"`
+          .map(
+            ([inputId, value]) =>
+              `  - Input "${inputId}": "${value || "(empty)"}"`
           )
           .join("\n");
         body += `\n\n[Student inputs${locked}:\n${inputLines}\n]`;
       }
 
-      // Note if user has edited this section
       if (item.userEdits && item.userEdits.length > 0) {
         body += `\n\n[Edited by student ${item.userEdits.length} time(s)]`;
       }
@@ -60,6 +74,27 @@ function serializeWhiteboard(items: WhiteboardItem[]): string {
     })
     .join("\n\n---\n\n");
 }
+
+// -----------------------------------------------
+// Tool call timeout helper
+// -----------------------------------------------
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Tool call "${label}" timed out after ${ms}ms`));
+    }, ms);
+
+    promise.then(
+      (val) => { clearTimeout(timer); resolve(val); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
+// -----------------------------------------------
+// Hook
+// -----------------------------------------------
 
 export function useLiveSession(): UseLiveSessionReturn {
   // --- State ---
@@ -75,7 +110,9 @@ export function useLiveSession(): UseLiveSessionReturn {
   const [error, setError] = useState<string | null>(null);
   const [documentUploadStatus, setDocumentUploadStatus] =
     useState<DocumentUploadStatus>(null);
-  const [documentUploadError, setDocumentUploadError] = useState<string | null>(null);
+  const [documentUploadError, setDocumentUploadError] = useState<
+    string | null
+  >(null);
   const [whiteboardHideRequested, setWhiteboardHideRequested] = useState(false);
   const [whiteboardShowRequested, setWhiteboardShowRequested] = useState(false);
 
@@ -87,7 +124,9 @@ export function useLiveSession(): UseLiveSessionReturn {
   const namespaceRef = useRef<string>("");
   const statusRef = useRef<LiveSessionState["status"]>("idle");
   const whiteboardRef = useRef<WhiteboardItem[]>([]);
-  const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const whiteboardOpenRef = useRef(false);
 
   // Reconnection state
@@ -100,6 +139,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     tools: unknown[];
     voice: string;
   } | null>(null);
+
+  // GoAway-triggered reconnect flag
+  const goAwayReconnectRef = useRef(false);
 
   // Keep refs in sync
   useEffect(() => {
@@ -114,17 +156,20 @@ export function useLiveSession(): UseLiveSessionReturn {
   useEffect(() => {
     return () => {
       isReconnectingRef.current = false;
+      goAwayReconnectRef.current = false;
       clientRef.current?.disconnect();
       audioRef.current?.destroy();
       volumeRef.current?.stop();
-      if (uploadDismissTimerRef.current) clearTimeout(uploadDismissTimerRef.current);
+      if (uploadDismissTimerRef.current)
+        clearTimeout(uploadDismissTimerRef.current);
     };
   }, []);
 
   // --- Upload UI helpers ---
 
   const showUploadButtonRef = useRef((message: string) => {
-    if (uploadDismissTimerRef.current) clearTimeout(uploadDismissTimerRef.current);
+    if (uploadDismissTimerRef.current)
+      clearTimeout(uploadDismissTimerRef.current);
     setShowUploadUI(true);
     setUploadUIMessage(message);
   });
@@ -138,418 +183,515 @@ export function useLiveSession(): UseLiveSessionReturn {
     setUploadUIMessage("");
   });
 
-  // --- Tool call handler ---
+  // -----------------------------------------------
+  // Tool call handler — wrapped in try/catch + timeout
+  // -----------------------------------------------
+
   const handleToolCall = useCallback(
     async (id: string, name: string, args: Record<string, unknown>) => {
       const client = clientRef.current;
       if (!client) return;
 
-      switch (name) {
-        case "search_knowledge_base": {
-          setAiState("thinking");
-          try {
-            const res = await fetch("/api/session/search-knowledge", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                query: args.query as string,
-                sessionId: sessionIdRef.current,
-                namespace: namespaceRef.current,
-              }),
-            });
-            const data = await res.json();
+      // Gate audio + queue messages while we process
+      client.markToolCallPending();
+      setAiState("thinking");
 
-            if (data.chunks?.length) {
-              const formatted = data.chunks
-                .map(
-                  (c: { index: number; heading: string; content: string }) =>
-                    `[Result ${c.index} — ${c.heading}]\n${c.content}`
-                )
-                .join("\n\n---\n\n");
-
-              client.sendToolResponse(id, name, {
-                results: formatted,
-                count: data.chunks.length,
-                note:
-                  "Use these results to answer the student. If results contain " +
-                  "image URLs, embed them in your whiteboard markdown with ![alt](url). " +
-                  "If results contain LaTeX, include it naturally with $ or $$ delimiters.",
-              });
-            } else {
-              client.sendToolResponse(id, name, {
-                results: "",
-                count: 0,
-                note: "No relevant information found in the knowledge base.",
-              });
-            }
-          } catch {
-            client.sendToolResponse(id, name, {
-              error: "Failed to search knowledge base.",
-            });
-          }
-          break;
-        }
-
-        case "add_to_whiteboard": {
-          const newItem: WhiteboardItem = {
-            id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            contentType: "markdown",
-            content: args.content as string,
-            title: args.title as string | undefined,
-            addedAt: Date.now(),
-          };
-
-          setWhiteboard((prev) => [...prev, newItem]);
-          whiteboardOpenRef.current = true;
-
-          const currentCount = whiteboardRef.current.length + 1;
+      try {
+        // Wrap the actual work in a timeout
+        await withTimeout(
+          executeToolCall(client, id, name, args),
+          TOOL_CALL_TIMEOUT_MS,
+          name
+        );
+      } catch (err) {
+        // Tool call failed or timed out — send error to Gemini
+        // so it doesn't hang waiting forever
+        console.error(`[useLiveSession] Tool call "${name}" failed:`, err);
+        try {
           client.sendToolResponse(id, name, {
-            displayed: true,
-            itemId: newItem.id,
-            totalItems: currentCount,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Tool call failed unexpectedly",
           });
-          break;
+        } catch {
+          // sendToolResponse itself failed — connection may be dead
+          console.error("[useLiveSession] Failed to send error tool response");
         }
-
-        // -----------------------------------------------
-        // Phase 1: Edit a whiteboard item (find-and-replace)
-        // -----------------------------------------------
-        case "edit_whiteboard_item": {
-          const itemId = args.itemId as string;
-          const oldText = args.oldText as string;
-          const newText = args.newText as string;
-
-          const items = whiteboardRef.current;
-          const target = items.find((item) => item.id === itemId);
-
-          if (!target) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-            });
-            break;
-          }
-
-          if (!target.content.includes(oldText)) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Text not found in item "${itemId}". The oldText must match exactly (case-sensitive). Use get_whiteboard_contents to see the exact content.`,
-            });
-            break;
-          }
-
-          const updatedContent = target.content.replace(oldText, newText);
-
-          setWhiteboard((prev) =>
-            prev.map((item) =>
-              item.id === itemId
-                ? { ...item, content: updatedContent }
-                : item
-            )
-          );
-
-          client.sendToolResponse(id, name, {
-            success: true,
-            itemId,
-            note: newText === ""
-              ? `Removed "${oldText.slice(0, 50)}${oldText.length > 50 ? "..." : ""}" from the section.`
-              : `Replaced text in section. The whiteboard has been updated.`,
-          });
-          break;
-        }
-
-        // -----------------------------------------------
-        // Phase 1: Remove an entire whiteboard item
-        // -----------------------------------------------
-        case "remove_whiteboard_item": {
-          const itemId = args.itemId as string;
-          const items = whiteboardRef.current;
-          const target = items.find((item) => item.id === itemId);
-
-          if (!target) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-            });
-            break;
-          }
-
-          setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
-
-          const remaining = whiteboardRef.current.length - 1;
-          client.sendToolResponse(id, name, {
-            success: true,
-            removedItemId: itemId,
-            remainingItems: remaining,
-          });
-          break;
-        }
-
-        // -----------------------------------------------
-        // Phase 2: Highlight / color text
-        // -----------------------------------------------
-        case "highlight_whiteboard": {
-          const itemId = args.itemId as string;
-          const targetText = args.targetText as string;
-          const style = args.style as string;
-
-          const items = whiteboardRef.current;
-          const target = items.find((item) => item.id === itemId);
-
-          if (!target) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-            });
-            break;
-          }
-
-          if (!target.content.includes(targetText)) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Text not found in item "${itemId}". The targetText must match exactly.`,
-            });
-            break;
-          }
-
-          let wrapped: string;
-          switch (style) {
-            case "highlight":
-              wrapped = `==${targetText}==`;
-              break;
-            case "red":
-              wrapped = `<span style="color:#ef4444">${targetText}</span>`;
-              break;
-            case "green":
-              wrapped = `<span style="color:#22c55e">${targetText}</span>`;
-              break;
-            case "blue":
-              wrapped = `<span style="color:#3b82f6">${targetText}</span>`;
-              break;
-            case "underline":
-              wrapped = `<u>${targetText}</u>`;
-              break;
-            default:
-              wrapped = `==${targetText}==`;
-          }
-
-          const updatedContent = target.content.replace(targetText, wrapped);
-
-          setWhiteboard((prev) =>
-            prev.map((item) =>
-              item.id === itemId
-                ? { ...item, content: updatedContent }
-                : item
-            )
-          );
-
-          client.sendToolResponse(id, name, {
-            success: true,
-            itemId,
-            style,
-            note: `Applied "${style}" styling to the target text.`,
-          });
-          break;
-        }
-
-        // -----------------------------------------------
-        // Phase 3: Get user inputs from a whiteboard item
-        // -----------------------------------------------
-        case "get_user_inputs": {
-          const itemId = args.itemId as string;
-          const items = whiteboardRef.current;
-          const target = items.find((item) => item.id === itemId);
-
-          if (!target) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-            });
-            break;
-          }
-
-          const inputs = target.inputs || {};
-          const inputCount = Object.keys(inputs).length;
-          const filledCount = Object.values(inputs).filter((v) => v.trim().length > 0).length;
-
-          client.sendToolResponse(id, name, {
-            success: true,
-            itemId,
-            locked: target.locked || false,
-            inputs,
-            inputCount,
-            filledCount,
-            note: inputCount === 0
-              ? "This section has no input zones."
-              : `${filledCount}/${inputCount} inputs filled.`,
-          });
-          break;
-        }
-
-        // -----------------------------------------------
-        // Phase 3: Lock inputs in a whiteboard item
-        // -----------------------------------------------
-        case "lock_inputs": {
-          const itemId = args.itemId as string;
-          const items = whiteboardRef.current;
-          const target = items.find((item) => item.id === itemId);
-
-          if (!target) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-            });
-            break;
-          }
-
-          if (target.locked) {
-            client.sendToolResponse(id, name, {
-              success: true,
-              itemId,
-              note: "Inputs were already locked.",
-              inputs: target.inputs || {},
-            });
-            break;
-          }
-
-          setWhiteboard((prev) =>
-            prev.map((item) =>
-              item.id === itemId
-                ? { ...item, locked: true }
-                : item
-            )
-          );
-
-          const inputs = target.inputs || {};
-          client.sendToolResponse(id, name, {
-            success: true,
-            itemId,
-            locked: true,
-            inputs,
-            note: "All input zones are now locked. The student can no longer edit their answers.",
-          });
-          break;
-        }
-
-        // -----------------------------------------------
-        // Phase 3: Unlock inputs in a whiteboard item
-        // -----------------------------------------------
-        case "unlock_inputs": {
-          const itemId = args.itemId as string;
-          const items = whiteboardRef.current;
-          const target = items.find((item) => item.id === itemId);
-
-          if (!target) {
-            client.sendToolResponse(id, name, {
-              success: false,
-              error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-            });
-            break;
-          }
-
-          if (!target.locked) {
-            client.sendToolResponse(id, name, {
-              success: true,
-              itemId,
-              note: "Inputs were already unlocked.",
-            });
-            break;
-          }
-
-          setWhiteboard((prev) =>
-            prev.map((item) =>
-              item.id === itemId
-                ? { ...item, locked: false }
-                : item
-            )
-          );
-
-          client.sendToolResponse(id, name, {
-            success: true,
-            itemId,
-            locked: false,
-            inputs: target.inputs || {},
-            note: "All input zones are now unlocked. The student can edit their answers again.",
-          });
-          break;
-        }
-
-        case "get_whiteboard_contents": {
-          const serialized = serializeWhiteboard(whiteboardRef.current);
-          client.sendToolResponse(id, name, {
-            totalItems: whiteboardRef.current.length,
-            panelOpen: whiteboardOpenRef.current,
-            contents: serialized,
-          });
-          break;
-        }
-
-        case "clear_whiteboard": {
-          const count = whiteboardRef.current.length;
-          setWhiteboard([]);
-          client.sendToolResponse(id, name, {
-            cleared: true,
-            itemsRemoved: count,
-          });
-          break;
-        }
-
-        case "hide_whiteboard": {
-          whiteboardOpenRef.current = false;
-          setWhiteboardHideRequested(true);
-          client.sendToolResponse(id, name, {
-            hidden: true,
-            note: "Whiteboard panel closed. Items are preserved and will reappear when reopened.",
-          });
-          break;
-        }
-
-        case "open_whiteboard": {
-          whiteboardOpenRef.current = true;
-          setWhiteboardShowRequested(true);
-          client.sendToolResponse(id, name, {
-            opened: true,
-            itemCount: whiteboardRef.current.length,
-            note: whiteboardRef.current.length > 0
-              ? `Whiteboard panel opened with ${whiteboardRef.current.length} existing item(s).`
-              : "Whiteboard panel opened. It is currently empty.",
-          });
-          break;
-        }
-
-        case "show_upload_ui": {
-          showUploadButtonRef.current((args.message as string) || "Upload a document");
-          client.sendToolResponse(id, name, { displayed: true });
-          break;
-        }
-
-        case "hide_upload_ui": {
-          hideUploadButtonRef.current();
-          client.sendToolResponse(id, name, { dismissed: true });
-          break;
-        }
-
-        case "show_camera_ui": {
-          setShowCameraUI(true);
-          setCameraUIMessage(
-            (args.message as string) || "Take a photo or upload an image"
-          );
-          client.sendToolResponse(id, name, { displayed: true });
-          break;
-        }
-
-        default: {
-          console.warn(`[useLiveSession] Unknown tool call: ${name}`);
-          client.sendToolResponse(id, name, {
-            error: `Unknown function: ${name}`,
-          });
-        }
+      } finally {
+        // ALWAYS clear the gate, even if everything crashed
+        client.clearToolCallPending();
       }
     },
     []
   );
 
-  // --- Auto-reconnect logic ---
+  // -----------------------------------------------
+  // Actual tool execution (separated for timeout wrapper)
+  // -----------------------------------------------
+
+  async function executeToolCall(
+    client: GeminiLiveClient,
+    id: string,
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<void> {
+    switch (name) {
+      case "search_knowledge_base": {
+        const res = await fetch("/api/session/search-knowledge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: args.query as string,
+            sessionId: sessionIdRef.current,
+            namespace: namespaceRef.current,
+          }),
+        });
+        const data = await res.json();
+
+        if (data.chunks?.length) {
+          const formatted = data.chunks
+            .map(
+              (c: { index: number; heading: string; content: string }) =>
+                `[Result ${c.index} — ${c.heading}]\n${c.content}`
+            )
+            .join("\n\n---\n\n");
+
+          client.sendToolResponse(id, name, {
+            results: formatted,
+            count: data.chunks.length,
+            note:
+              "Use these results to answer the student. If results contain " +
+              "image URLs, embed them in your whiteboard markdown with ![alt](url). " +
+              "If results contain LaTeX, include it naturally with $ or $$ delimiters.",
+          });
+        } else {
+          client.sendToolResponse(id, name, {
+            results: "",
+            count: 0,
+            note: "No relevant information found in the knowledge base.",
+          });
+        }
+        break;
+      }
+
+      case "add_to_whiteboard": {
+        const newItem: WhiteboardItem = {
+          id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          contentType: "markdown",
+          content: args.content as string,
+          title: args.title as string | undefined,
+          addedAt: Date.now(),
+        };
+
+        setWhiteboard((prev) => [...prev, newItem]);
+        whiteboardOpenRef.current = true;
+
+        const currentCount = whiteboardRef.current.length + 1;
+        client.sendToolResponse(id, name, {
+          displayed: true,
+          itemId: newItem.id,
+          totalItems: currentCount,
+        });
+        break;
+      }
+
+      case "edit_whiteboard_item": {
+        const itemId = args.itemId as string;
+        const oldText = args.oldText as string;
+        const newText = args.newText as string;
+
+        const items = whiteboardRef.current;
+        const target = items.find((item) => item.id === itemId);
+
+        if (!target) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+          });
+          break;
+        }
+
+        if (!target.content.includes(oldText)) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Text not found in item "${itemId}". The oldText must match exactly (case-sensitive). Use get_whiteboard_contents to see the exact content.`,
+          });
+          break;
+        }
+
+        const updatedContent = target.content.replace(oldText, newText);
+
+        setWhiteboard((prev) =>
+          prev.map((item) =>
+            item.id === itemId ? { ...item, content: updatedContent } : item
+          )
+        );
+
+        client.sendToolResponse(id, name, {
+          success: true,
+          itemId,
+          note:
+            newText === ""
+              ? `Removed "${oldText.slice(0, 50)}${oldText.length > 50 ? "..." : ""}" from the section.`
+              : `Replaced text in section. The whiteboard has been updated.`,
+        });
+        break;
+      }
+
+      case "remove_whiteboard_item": {
+        const itemId = args.itemId as string;
+        const items = whiteboardRef.current;
+        const target = items.find((item) => item.id === itemId);
+
+        if (!target) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+          });
+          break;
+        }
+
+        setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
+
+        const remaining = whiteboardRef.current.length - 1;
+        client.sendToolResponse(id, name, {
+          success: true,
+          removedItemId: itemId,
+          remainingItems: remaining,
+        });
+        break;
+      }
+
+      case "highlight_whiteboard": {
+        const itemId = args.itemId as string;
+        const targetText = args.targetText as string;
+        const style = args.style as string;
+
+        const items = whiteboardRef.current;
+        const target = items.find((item) => item.id === itemId);
+
+        if (!target) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+          });
+          break;
+        }
+
+        if (!target.content.includes(targetText)) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Text not found in item "${itemId}". The targetText must match exactly.`,
+          });
+          break;
+        }
+
+        let wrapped: string;
+        switch (style) {
+          case "highlight":
+            wrapped = `==${targetText}==`;
+            break;
+          case "red":
+            wrapped = `<span style="color:#ef4444">${targetText}</span>`;
+            break;
+          case "green":
+            wrapped = `<span style="color:#22c55e">${targetText}</span>`;
+            break;
+          case "blue":
+            wrapped = `<span style="color:#3b82f6">${targetText}</span>`;
+            break;
+          case "underline":
+            wrapped = `<u>${targetText}</u>`;
+            break;
+          default:
+            wrapped = `==${targetText}==`;
+        }
+
+        const highlightedContent = target.content.replace(targetText, wrapped);
+
+        setWhiteboard((prev) =>
+          prev.map((item) =>
+            item.id === itemId
+              ? { ...item, content: highlightedContent }
+              : item
+          )
+        );
+
+        client.sendToolResponse(id, name, {
+          success: true,
+          itemId,
+          style,
+          note: `Applied "${style}" styling to the target text.`,
+        });
+        break;
+      }
+
+      case "get_user_inputs": {
+        const itemId = args.itemId as string;
+        const items = whiteboardRef.current;
+        const target = items.find((item) => item.id === itemId);
+
+        if (!target) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+          });
+          break;
+        }
+
+        const inputs = target.inputs || {};
+        const inputCount = Object.keys(inputs).length;
+        const filledCount = Object.values(inputs).filter(
+          (v) => v.trim().length > 0
+        ).length;
+
+        client.sendToolResponse(id, name, {
+          success: true,
+          itemId,
+          locked: target.locked || false,
+          inputs,
+          inputCount,
+          filledCount,
+          note:
+            inputCount === 0
+              ? "This section has no input zones."
+              : `${filledCount}/${inputCount} inputs filled.`,
+        });
+        break;
+      }
+
+      case "lock_inputs": {
+        const itemId = args.itemId as string;
+        const items = whiteboardRef.current;
+        const target = items.find((item) => item.id === itemId);
+
+        if (!target) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+          });
+          break;
+        }
+
+        if (target.locked) {
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            note: "Inputs were already locked.",
+            inputs: target.inputs || {},
+          });
+          break;
+        }
+
+        setWhiteboard((prev) =>
+          prev.map((item) =>
+            item.id === itemId ? { ...item, locked: true } : item
+          )
+        );
+
+        const inputs = target.inputs || {};
+        client.sendToolResponse(id, name, {
+          success: true,
+          itemId,
+          locked: true,
+          inputs,
+          note: "All input zones are now locked. The student can no longer edit their answers.",
+        });
+        break;
+      }
+
+      case "unlock_inputs": {
+        const itemId = args.itemId as string;
+        const items = whiteboardRef.current;
+        const target = items.find((item) => item.id === itemId);
+
+        if (!target) {
+          client.sendToolResponse(id, name, {
+            success: false,
+            error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
+          });
+          break;
+        }
+
+        if (!target.locked) {
+          client.sendToolResponse(id, name, {
+            success: true,
+            itemId,
+            note: "Inputs were already unlocked.",
+          });
+          break;
+        }
+
+        setWhiteboard((prev) =>
+          prev.map((item) =>
+            item.id === itemId ? { ...item, locked: false } : item
+          )
+        );
+
+        client.sendToolResponse(id, name, {
+          success: true,
+          itemId,
+          locked: false,
+          inputs: target.inputs || {},
+          note: "All input zones are now unlocked. The student can edit their answers again.",
+        });
+        break;
+      }
+
+      case "get_whiteboard_contents": {
+        const serialized = serializeWhiteboard(whiteboardRef.current);
+        client.sendToolResponse(id, name, {
+          totalItems: whiteboardRef.current.length,
+          panelOpen: whiteboardOpenRef.current,
+          contents: serialized,
+        });
+        break;
+      }
+
+      case "clear_whiteboard": {
+        const count = whiteboardRef.current.length;
+        setWhiteboard([]);
+        client.sendToolResponse(id, name, {
+          cleared: true,
+          itemsRemoved: count,
+        });
+        break;
+      }
+
+      case "hide_whiteboard": {
+        whiteboardOpenRef.current = false;
+        setWhiteboardHideRequested(true);
+        client.sendToolResponse(id, name, {
+          hidden: true,
+          note: "Whiteboard panel closed. Items are preserved and will reappear when reopened.",
+        });
+        break;
+      }
+
+      case "open_whiteboard": {
+        whiteboardOpenRef.current = true;
+        setWhiteboardShowRequested(true);
+        client.sendToolResponse(id, name, {
+          opened: true,
+          itemCount: whiteboardRef.current.length,
+          note:
+            whiteboardRef.current.length > 0
+              ? `Whiteboard panel opened with ${whiteboardRef.current.length} existing item(s).`
+              : "Whiteboard panel opened. It is currently empty.",
+        });
+        break;
+      }
+
+      case "show_upload_ui": {
+        showUploadButtonRef.current(
+          (args.message as string) || "Upload a document"
+        );
+        client.sendToolResponse(id, name, { displayed: true });
+        break;
+      }
+
+      case "hide_upload_ui": {
+        hideUploadButtonRef.current();
+        client.sendToolResponse(id, name, { dismissed: true });
+        break;
+      }
+
+      case "show_camera_ui": {
+        setShowCameraUI(true);
+        setCameraUIMessage(
+          (args.message as string) || "Take a photo or upload an image"
+        );
+        client.sendToolResponse(id, name, { displayed: true });
+        break;
+      }
+
+      default: {
+        console.warn(`[useLiveSession] Unknown tool call: ${name}`);
+        client.sendToolResponse(id, name, {
+          error: `Unknown function: ${name}`,
+        });
+      }
+    }
+  }
+
+  // -----------------------------------------------
+  // GoAway-triggered proactive reconnect
+  // -----------------------------------------------
+
+  const handleGoAwayReconnect = useCallback(async () => {
+    const data = sessionDataRef.current;
+    const client = clientRef.current;
+    if (!data || !client || goAwayReconnectRef.current) return;
+
+    // Don't reconnect if a tool call is in progress — wait for it
+    if (client.toolCallPending) {
+      console.log(
+        "[useLiveSession] GoAway received but tool call pending — deferring reconnect"
+      );
+      // Retry in 2 seconds
+      setTimeout(() => handleGoAwayReconnect(), 2000);
+      return;
+    }
+
+    goAwayReconnectRef.current = true;
+    const handle = client.resumptionHandle;
+
+    console.log(
+      "[useLiveSession] GoAway — proactively reconnecting with handle:",
+      handle?.slice(0, 20)
+    );
+
+    try {
+      client.disconnect();
+
+      const newClient = new GeminiLiveClient({
+        model: data.model,
+        apiKey: data.apiKey,
+        systemInstruction: data.systemInstruction,
+        tools: data.tools as Tool[],
+        voice: data.voice,
+        temperature: 0.7,
+      });
+
+      newClient.on(handleEventRef.current);
+      clientRef.current = newClient;
+
+      await newClient.connect(handle || undefined);
+
+      // Re-attach mic
+      if (audioRef.current) {
+        audioRef.current.stopMic();
+        audioRef.current.flush();
+
+        await audioRef.current.startMic((base64) => {
+          newClient.sendAudio(base64);
+        });
+
+        if (audioRef.current.context && audioRef.current.micSourceNode) {
+          volumeRef.current?.stop();
+          const vol = new VolumeMonitor();
+          vol.start(
+            audioRef.current.context,
+            audioRef.current.micSourceNode,
+            setMicLevel
+          );
+          volumeRef.current = vol;
+        }
+      }
+
+      console.log("[useLiveSession] GoAway reconnect succeeded");
+    } catch (err) {
+      console.error("[useLiveSession] GoAway reconnect failed:", err);
+    } finally {
+      goAwayReconnectRef.current = false;
+    }
+  }, []);
+
+  // -----------------------------------------------
+  // Auto-reconnect on disconnect
+  // -----------------------------------------------
+
   const attemptReconnect = useCallback(async () => {
     const data = sessionDataRef.current;
     const client = clientRef.current;
@@ -561,7 +703,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     if (attempt >= MAX_RECONNECT_ATTEMPTS) {
       isReconnectingRef.current = false;
       setStatus("error");
-      setError("Connection lost after multiple retries. Please click Try Again.");
+      setError(
+        "Connection lost after multiple retries. Please click Try Again."
+      );
       return;
     }
 
@@ -619,7 +763,11 @@ export function useLiveSession(): UseLiveSessionReturn {
         if (audioRef.current.context && audioRef.current.micSourceNode) {
           volumeRef.current?.stop();
           const vol = new VolumeMonitor();
-          vol.start(audioRef.current.context, audioRef.current.micSourceNode, setMicLevel);
+          vol.start(
+            audioRef.current.context,
+            audioRef.current.micSourceNode,
+            setMicLevel
+          );
           volumeRef.current = vol;
         }
       }
@@ -627,11 +775,17 @@ export function useLiveSession(): UseLiveSessionReturn {
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
     } catch (err) {
-      console.error(`[useLiveSession] Reconnect attempt ${attempt + 1} failed:`, err);
+      console.error(
+        `[useLiveSession] Reconnect attempt ${attempt + 1} failed:`,
+        err
+      );
     }
-  }, [handleToolCall]);
+  }, []);
 
-  // --- Gemini event handler ---
+  // -----------------------------------------------
+  // Gemini event handler
+  // -----------------------------------------------
+
   const handleEvent = useCallback(
     (event: GeminiLiveEvent) => {
       switch (event.type) {
@@ -642,11 +796,13 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         case "disconnected": {
           const code = event.code;
-          const isRetryable = code !== undefined && RECONNECT_CODES.includes(code);
+          const isRetryable =
+            code !== undefined && RECONNECT_CODES.includes(code);
           const wasEnded = statusRef.current === "ended";
           const alreadyReconnecting = isReconnectingRef.current;
+          const wasGoAway = goAwayReconnectRef.current;
 
-          if (wasEnded) break;
+          if (wasEnded || wasGoAway) break;
 
           if (isRetryable && !alreadyReconnecting) {
             attemptReconnect();
@@ -676,11 +832,19 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "tool_call":
+          // handleToolCall manages gating internally
           handleToolCall(event.id, event.name, event.args);
           break;
 
         case "tool_call_cancelled":
+          // Gemini cancelled ALL pending tool calls (e.g. user interrupted)
+          // Force-clear so audio flows again immediately
+          clientRef.current?.forceResetToolCallState();
           setAiState("idle");
+          break;
+
+        case "go_away":
+          handleGoAwayReconnect();
           break;
 
         case "error":
@@ -692,7 +856,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
       }
     },
-    [handleToolCall, attemptReconnect]
+    [handleToolCall, attemptReconnect, handleGoAwayReconnect]
   );
 
   const handleEventRef = useRef(handleEvent);
@@ -700,7 +864,10 @@ export function useLiveSession(): UseLiveSessionReturn {
     handleEventRef.current = handleEvent;
   }, [handleEvent]);
 
-  // --- Shared connection logic ---
+  // -----------------------------------------------
+  // Shared connection logic
+  // -----------------------------------------------
+
   const connectToGemini = useCallback(
     async (sessionData: {
       model: string;
@@ -712,6 +879,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       sessionDataRef.current = sessionData;
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
+      goAwayReconnectRef.current = false;
 
       const audio = new AudioEngine();
       await audio.init();
@@ -812,6 +980,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const endSession = useCallback(() => {
     setStatus("ended");
     isReconnectingRef.current = false;
+    goAwayReconnectRef.current = false;
     volumeRef.current?.stop();
     audioRef.current?.destroy();
     clientRef.current?.disconnect();
@@ -829,7 +998,9 @@ export function useLiveSession(): UseLiveSessionReturn {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ namespace: ns }),
-      }).catch((err) => console.warn("[useLiveSession] Cleanup failed:", err));
+      }).catch((err) =>
+        console.warn("[useLiveSession] Cleanup failed:", err)
+      );
     }
   }, []);
 
@@ -865,7 +1036,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     }
   }, []);
 
-  // --- Phase 3: Update user input in a whiteboard item ---
   const updateWhiteboardInput = useCallback(
     (itemId: string, inputId: string, value: string) => {
       setWhiteboard((prev) =>
@@ -882,7 +1052,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     []
   );
 
-  // --- Phase 4: User manually edits whiteboard content ---
   const editWhiteboardContent = useCallback(
     (itemId: string, newContent: string) => {
       const items = whiteboardRef.current;
@@ -890,8 +1059,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       if (!target || target.content === newContent) return;
 
       const oldContent = target.content;
-
-      // Find the actual changed portion for a concise AI notification
       const diff = computeSimpleDiff(oldContent, newContent);
 
       const edit = {
@@ -912,15 +1079,14 @@ export function useLiveSession(): UseLiveSessionReturn {
         )
       );
 
-      // Notify the AI about the edit
       if (clientRef.current && statusRef.current === "connected") {
         const truncatedOld = diff.removed.slice(0, 200);
         const truncatedNew = diff.added.slice(0, 200);
 
         clientRef.current.sendText(
           `[WHITEBOARD_EDIT: ${itemId}] The student edited a whiteboard section.\n` +
-          `Changed: "${truncatedOld}${diff.removed.length > 200 ? "..." : ""}"\n` +
-          `To: "${truncatedNew}${diff.added.length > 200 ? "..." : ""}"`
+            `Changed: "${truncatedOld}${diff.removed.length > 200 ? "..." : ""}"\n` +
+            `To: "${truncatedNew}${diff.added.length > 200 ? "..." : ""}"`
         );
       }
     },
@@ -931,14 +1097,17 @@ export function useLiveSession(): UseLiveSessionReturn {
   const dismissUploadUI = useCallback(() => hideUploadButtonRef.current(), []);
   const dismissCameraUI = useCallback(() => setShowCameraUI(false), []);
 
-  const onImageCaptured = useCallback((base64: string, mimeType: string) => {
-    setShowCameraUI(false);
-    clientRef.current?.sendImage(
-      base64,
-      mimeType,
-      "Here is the image I want to share with you. Please look at it and help me."
-    );
-  }, []);
+  const onImageCaptured = useCallback(
+    (base64: string, mimeType: string) => {
+      setShowCameraUI(false);
+      clientRef.current?.sendImage(
+        base64,
+        mimeType,
+        "Here is the image I want to share with you. Please look at it and help me."
+      );
+    },
+    []
+  );
 
   // --- Mid-session document upload ---
   const uploadDocument = useCallback(async (file: File) => {
@@ -1065,27 +1234,21 @@ function waitForTurnComplete(
   });
 }
 
-/**
- * Compute a simple diff between two strings.
- * Finds the common prefix and suffix, then extracts what was removed vs added.
- * Good enough for showing the AI what a user changed.
- */
 function computeSimpleDiff(
   oldText: string,
   newText: string
 ): { removed: string; added: string } {
-  // Find common prefix
   let prefixLen = 0;
   const minLen = Math.min(oldText.length, newText.length);
   while (prefixLen < minLen && oldText[prefixLen] === newText[prefixLen]) {
     prefixLen++;
   }
 
-  // Find common suffix (not overlapping with prefix)
   let suffixLen = 0;
   while (
     suffixLen < minLen - prefixLen &&
-    oldText[oldText.length - 1 - suffixLen] === newText[newText.length - 1 - suffixLen]
+    oldText[oldText.length - 1 - suffixLen] ===
+      newText[newText.length - 1 - suffixLen]
   ) {
     suffixLen++;
   }

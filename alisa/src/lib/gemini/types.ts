@@ -48,6 +48,12 @@ export interface SetupMessage {
     systemInstruction?: { parts: { text: string }[] };
     tools?: Tool[];
     sessionResumption?: { handle?: string } | Record<string, never>;
+    contextWindowCompression?: {
+      triggerTokens: number;
+      slidingWindow: {
+        targetTokens: number;
+      };
+    };
   };
 }
 
@@ -107,12 +113,17 @@ export interface ToolCallMessage {
   };
 }
 
+export interface GoAwayMessage {
+  timeLeft: string; // e.g. "30s"
+}
+
 export interface ServerMessage {
   setupComplete?: Record<string, unknown>;
   serverContent?: ServerContent;
   toolCall?: ToolCallMessage["toolCall"];
   toolCallCancellation?: { ids: string[] };
   sessionResumptionUpdate?: { newHandle: string };
+  goAway?: GoAwayMessage;
 }
 
 // --- Event Types ---
@@ -127,4 +138,5 @@ export type GeminiLiveEvent =
   | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
   | { type: "tool_call_cancelled"; ids: string[] }
   | { type: "error"; error: Error }
-  | { type: "session_resumption"; handle: string };
+  | { type: "session_resumption"; handle: string }
+  | { type: "go_away"; timeLeft: string };

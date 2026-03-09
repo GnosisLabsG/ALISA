@@ -7,4 +7,5 @@ export type {
   FunctionDeclaration,
   Tool,
   ServerMessage,
+  GoAwayMessage,
 } from "./types";
