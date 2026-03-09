@@ -12,6 +12,9 @@
 //     the 10-min connection limit is approaching.
 //   - Error boundaries: unhandled throws inside tool handlers are
 //     caught and surfaced to Gemini as error responses.
+//   - Deferred idle state: aiState stays "speaking" until the
+//     AudioEngine's jitter buffer and scheduled sources fully drain,
+//     preventing the orb from going idle while audio is still playing.
 
 "use client";
 
@@ -142,6 +145,10 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // GoAway-triggered reconnect flag
   const goAwayReconnectRef = useRef(false);
+
+  // Deferred idle: tracks whether Gemini signaled turn_complete
+  // so we can wait for audio playback to finish before going idle.
+  const turnCompleteRef = useRef(false);
 
   // Keep refs in sync
   useEffect(() => {
@@ -659,10 +666,16 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       await newClient.connect(handle || undefined);
 
-      // Re-attach mic
+      // Re-attach mic — wait for any greeting audio to drain first
       if (audioRef.current) {
         audioRef.current.stopMic();
         audioRef.current.flush();
+        turnCompleteRef.current = false;
+
+        // Wait for post-reconnect greeting audio to finish playing
+        // before turning mic on (prevents background noise from
+        // interrupting the AI's reconnect greeting)
+        await audioRef.current.waitForIdle(5000);
 
         await audioRef.current.startMic((base64) => {
           newClient.sendAudio(base64);
@@ -725,6 +738,7 @@ export function useLiveSession(): UseLiveSessionReturn {
 
     try {
       clientRef.current?.disconnect();
+      turnCompleteRef.current = false;
 
       const newClient = new GeminiLiveClient({
         model: data.model,
@@ -755,6 +769,9 @@ export function useLiveSession(): UseLiveSessionReturn {
       if (audioRef.current) {
         audioRef.current.stopMic();
         audioRef.current.flush();
+
+        // Wait for the reconnect greeting to finish before opening mic
+        await audioRef.current.waitForIdle(5000);
 
         await audioRef.current.startMic((base64) => {
           newClient.sendAudio(base64);
@@ -815,6 +832,7 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         case "audio":
           setAiState("speaking");
+          turnCompleteRef.current = false; // Reset — still receiving audio
           audioRef.current?.playAudio(event.data);
           break;
 
@@ -823,12 +841,22 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "interrupted":
+          turnCompleteRef.current = false; // Cancel deferred idle
           audioRef.current?.flush();
           setAiState("idle");
           break;
 
         case "turn_complete":
-          setAiState("idle");
+          // Don't go idle immediately — audio may still be in the
+          // jitter buffer or scheduled for playback. Defer until
+          // AudioEngine's onPlaybackIdle fires.
+          if (audioRef.current?.hasPendingAudio) {
+            turnCompleteRef.current = true;
+          } else {
+            // No pending audio — go idle immediately
+            turnCompleteRef.current = false;
+            setAiState("idle");
+          }
           break;
 
         case "tool_call":
@@ -840,6 +868,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           // Gemini cancelled ALL pending tool calls (e.g. user interrupted)
           // Force-clear so audio flows again immediately
           clientRef.current?.forceResetToolCallState();
+          turnCompleteRef.current = false;
           setAiState("idle");
           break;
 
@@ -880,9 +909,19 @@ export function useLiveSession(): UseLiveSessionReturn {
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
       goAwayReconnectRef.current = false;
+      turnCompleteRef.current = false;
 
       const audio = new AudioEngine();
       await audio.init();
+
+      // When all audio finishes playing, check if we should go idle
+      audio.onPlaybackIdle = () => {
+        if (turnCompleteRef.current) {
+          turnCompleteRef.current = false;
+          setAiState("idle");
+        }
+      };
+
       audioRef.current = audio;
 
       const client = new GeminiLiveClient({
@@ -981,6 +1020,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     setStatus("ended");
     isReconnectingRef.current = false;
     goAwayReconnectRef.current = false;
+    turnCompleteRef.current = false;
     volumeRef.current?.stop();
     audioRef.current?.destroy();
     clientRef.current?.disconnect();

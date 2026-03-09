@@ -2,27 +2,53 @@
 //
 // Manages mic capture (16kHz PCM → base64) and audio playback (24kHz PCM).
 //
-// Mobile reliability fixes:
-//   - AudioContext created WITHOUT a forced sampleRate so the browser
-//     uses the hardware-native rate. The worklet's `sampleRate` global
-//     reflects this automatically and downsamples correctly.
-//   - iOS AudioContext unlock: we listen for touch/click events to
-//     resume a suspended context, since mobile browsers require a user
-//     gesture in the direct call stack.
-//   - getUserMedia constraints use `ideal` instead of `exact` to avoid
-//     OverconstrainedError on devices that don't support mono-only.
-//   - Fallback to ScriptProcessorNode if AudioWorklet fails to load
-//     (Safari iOS can fail silently with zero console output).
+// Playback pipeline (v2 — smooth audio):
+//   1. Incoming PCM chunks are decoded (Int16→Float32) and resampled
+//   2. Samples accumulate in a jitter buffer
+//   3. Once the buffer has enough data, playback begins
+//   4. Accumulated samples are consolidated into ~100ms AudioBuffers
+//   5. Fade-in applied only on first chunk after silence
+//   6. Fade-out applied only when silence gap detected
+//   7. Small scheduling gaps bridged smoothly; only large gaps hard-reset
+//
+// Mobile reliability:
+//   - AudioContext without forced sampleRate
+//   - iOS unlock via touch/click listeners
+//   - getUserMedia with `ideal` constraints
+//   - ScriptProcessorNode fallback if AudioWorklet fails
+
+import {
+  MIC_SAMPLE_RATE,
+  PLAYBACK_SAMPLE_RATE,
+  SCHEDULE_AHEAD_S,
+  FADE_SAMPLES,
+  JITTER_BUFFER_MS,
+  CONSOLIDATION_MS,
+  SILENCE_TIMEOUT_MS,
+  LARGE_GAP_THRESHOLD_S,
+  SMALL_GAP_LEAD_S,
+  PLAYBACK_IDLE_TIMEOUT_MS,
+  AUDIO_DEBUG,
+} from "@/lib/constants";
 
 type AudioChunkHandler = (base64: string) => void;
 
-const MIC_SAMPLE_RATE = 16000;
-const PLAYBACK_SAMPLE_RATE = 24000;
-const FADE_SAMPLES = 12;
-const SCHEDULE_AHEAD = 0.02;
-
 // ScriptProcessor fallback config
 const SCRIPT_PROCESSOR_BUFFER = 4096;
+
+// -----------------------------------------------
+// Debug logger — can be toggled at runtime via
+// (window as any).__ALISA_AUDIO_DEBUG = true
+// -----------------------------------------------
+
+function audioLog(...args: unknown[]) {
+  const runtimeFlag =
+    typeof window !== "undefined" &&
+    (window as Record<string, unknown>).__ALISA_AUDIO_DEBUG;
+  if (AUDIO_DEBUG || runtimeFlag) {
+    console.log("[AudioEngine]", ...args);
+  }
+}
 
 export class AudioEngine {
   private audioContext: AudioContext | null = null;
@@ -36,12 +62,26 @@ export class AudioEngine {
   private _spBuffer: number[] = [];
   private _spChunkSize = 1600; // ~100ms at 16kHz
 
-  // Playback state
+  // --- Playback state ---
   private playbackQueue: AudioBuffer[] = [];
   private scheduledSources: AudioBufferSourceNode[] = [];
   private nextPlayTime = 0;
   private isPlaying = false;
   private _isMicActive = false;
+
+  // --- Jitter buffer state ---
+  private pcmAccumulator: number[] = [];
+  private jitterReady = false;
+  private needsFadeIn = true;
+  private silenceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // --- Playback-complete callback ---
+  private _onPlaybackIdle: (() => void) | null = null;
+  private _playbackIdleFired = true;
+
+  // --- Stats (exposed for debug) ---
+  private _chunksReceived = 0;
+  private _buffersScheduled = 0;
 
   // iOS unlock listeners
   private _unlockBound: (() => void) | null = null;
@@ -59,13 +99,75 @@ export class AudioEngine {
   }
 
   /**
-   * Initialize the audio context.
-   * Does NOT force a sampleRate — lets the browser use the hardware-native
-   * rate, which avoids mismatch errors on mobile browsers.
+   * Register a callback that fires when all audio has finished playing.
+   * Accumulator empty + queue empty + all scheduled sources ended.
    */
+  set onPlaybackIdle(cb: (() => void) | null) {
+    this._onPlaybackIdle = cb;
+  }
+
+  /**
+   * Whether the engine has pending audio in any stage of the pipeline.
+   */
+  get hasPendingAudio(): boolean {
+    return (
+      this.pcmAccumulator.length > 0 ||
+      this.playbackQueue.length > 0 ||
+      this.scheduledSources.length > 0
+    );
+  }
+
+  /**
+   * Check if playback just became idle and fire the callback.
+   */
+  private checkPlaybackIdle() {
+    if (!this.hasPendingAudio && !this._playbackIdleFired) {
+      this._playbackIdleFired = true;
+      audioLog(
+        `Playback idle — ${this._chunksReceived} chunks received, ` +
+        `${this._buffersScheduled} buffers scheduled this burst`
+      );
+      this._chunksReceived = 0;
+      this._buffersScheduled = 0;
+      this._onPlaybackIdle?.();
+    }
+  }
+
+  /**
+   * Returns a promise that resolves when the playback pipeline is idle.
+   * Resolves immediately if already idle. Safety timeout prevents hanging.
+   */
+  waitForIdle(timeoutMs = PLAYBACK_IDLE_TIMEOUT_MS): Promise<void> {
+    if (!this.hasPendingAudio) return Promise.resolve();
+
+    return new Promise((resolve) => {
+      const prevCb = this._onPlaybackIdle;
+      let timer: ReturnType<typeof setTimeout>;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this._onPlaybackIdle = prevCb;
+      };
+
+      this._onPlaybackIdle = () => {
+        cleanup();
+        prevCb?.();
+        resolve();
+      };
+
+      timer = setTimeout(() => {
+        audioLog("waitForIdle timed out after", timeoutMs, "ms");
+        cleanup();
+        resolve();
+      }, timeoutMs);
+    });
+  }
+
+  // =================================================================
+  // Initialization
+  // =================================================================
+
   async init() {
-    // Don't force sampleRate — mobile devices may use 44100, 48000, etc.
-    // The worklet reads `sampleRate` automatically and downsamples correctly.
     const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     this.audioContext = new Ctx();
 
@@ -73,12 +175,8 @@ export class AudioEngine {
       `[AudioEngine] Created context at ${this.audioContext.sampleRate}Hz, state: ${this.audioContext.state}`
     );
 
-    // iOS/Safari: context may start suspended. Install unlock listeners
-    // so the next user gesture resumes it.
     this.installUnlockListeners();
 
-    // Try to load the AudioWorklet. If it fails (Safari iOS can fail
-    // silently), we fall back to ScriptProcessorNode.
     try {
       await this.audioContext.audioWorklet.addModule(
         "/worklets/audio-capture-processor.js"
@@ -94,12 +192,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Install touch/click listeners that resume a suspended AudioContext.
-   * Mobile browsers require resume() to be in the direct call stack
-   * of a user gesture — this catches cases where the context was
-   * created outside a gesture (e.g. deep in an async chain).
-   */
   private installUnlockListeners() {
     if (!this.audioContext) return;
 
@@ -111,9 +203,7 @@ export class AudioEngine {
         ctx.resume().then(() => {
           console.log(`[AudioEngine] Context resumed via user gesture, state: ${ctx.state}`);
           cleanup();
-        }).catch(() => {
-          // iOS "interrupted" state — try again on next gesture
-        });
+        }).catch(() => {});
       } else {
         cleanup();
       }
@@ -132,16 +222,15 @@ export class AudioEngine {
     );
   }
 
-  /**
-   * Start capturing mic audio.
-   * @param onChunk - called with base64-encoded 16kHz PCM chunks (~100ms)
-   */
+  // =================================================================
+  // Mic Capture
+  // =================================================================
+
   async startMic(onChunk: AudioChunkHandler) {
     if (!this.audioContext) throw new Error("AudioEngine not initialized");
 
     this.onAudioChunk = onChunk;
 
-    // Ensure context is running (may be suspended on mobile)
     if (this.audioContext.state === "suspended") {
       try {
         await this.audioContext.resume();
@@ -153,7 +242,6 @@ export class AudioEngine {
       }
     }
 
-    // Use relaxed constraints — `exact` can fail on mobile devices
     this.micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: { ideal: 1 },
@@ -163,7 +251,6 @@ export class AudioEngine {
       },
     });
 
-    // Log actual mic settings for debugging
     const track = this.micStream.getAudioTracks()[0];
     if (track) {
       const settings = track.getSettings();
@@ -184,9 +271,6 @@ export class AudioEngine {
     this._isMicActive = true;
   }
 
-  /**
-   * Primary path: AudioWorklet-based capture.
-   */
   private startWorkletCapture() {
     if (!this.audioContext || !this.micSource) return;
 
@@ -203,16 +287,10 @@ export class AudioEngine {
     };
 
     this.micSource.connect(this.micNode);
-    // Connect to a silent destination to keep the graph alive
     this.micNode.connect(this.audioContext.createGain());
     console.log("[AudioEngine] Worklet capture started");
   }
 
-  /**
-   * Fallback path: ScriptProcessorNode-based capture.
-   * Used when AudioWorklet fails to load (e.g. Safari iOS).
-   * Performs the same downsampling + Int16 conversion inline.
-   */
   private startScriptProcessorCapture() {
     if (!this.audioContext || !this.micSource) return;
 
@@ -229,16 +307,13 @@ export class AudioEngine {
       const input = e.inputBuffer.getChannelData(0);
       if (!this.onAudioChunk) return;
 
-      // Downsample to 16kHz
-      const downsampled = this.downsample(input, inputRate, MIC_SAMPLE_RATE);
+      const downsampled = this.downsampleMic(input, inputRate, MIC_SAMPLE_RATE);
       const pcm = this.floatToInt16(downsampled);
 
-      // Accumulate
       for (let i = 0; i < pcm.length; i++) {
         this._spBuffer.push(pcm[i]);
       }
 
-      // Send chunk
       if (this._spBuffer.length >= this._spChunkSize) {
         const chunk = new Int16Array(
           this._spBuffer.splice(0, this._spChunkSize)
@@ -249,14 +324,11 @@ export class AudioEngine {
     };
 
     this.micSource.connect(sp);
-    sp.connect(this.audioContext.destination); // Must connect to keep alive
+    sp.connect(this.audioContext.destination);
     this.micNode = sp;
     console.log("[AudioEngine] ScriptProcessor capture started (fallback)");
   }
 
-  /**
-   * Stop mic capture.
-   */
   stopMic() {
     this.micNode?.disconnect();
     this.micSource?.disconnect();
@@ -269,44 +341,151 @@ export class AudioEngine {
     this._spBuffer = [];
   }
 
+  // =================================================================
+  // Playback Pipeline
+  // =================================================================
+
   /**
-   * Enqueue raw PCM audio (24kHz, 16-bit, mono) for gapless playback.
+   * Enqueue raw PCM audio (24kHz, 16-bit, mono) for smooth playback.
    */
   playAudio(pcmData: ArrayBuffer) {
     if (!this.audioContext) return;
 
-    // Ensure context is running for playback too
     if (this.audioContext.state === "suspended") {
       this.audioContext.resume().catch(() => {});
     }
 
+    this._chunksReceived++;
+
+    // Reset silence timer — we're still receiving audio
+    this.resetSilenceTimer();
+
+    // Mark that we have pending audio
+    this._playbackIdleFired = false;
+
+    // Step 1: Int16 → Float32
     const int16 = new Int16Array(pcmData);
     let float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768;
     }
 
-    float32 = applyBoundaryFade(float32, FADE_SAMPLES);
-
+    // Step 2: Resample to AudioContext rate
     const ctxRate = this.audioContext.sampleRate;
     if (ctxRate !== PLAYBACK_SAMPLE_RATE) {
       float32 = resample(float32, PLAYBACK_SAMPLE_RATE, ctxRate);
     }
 
-    const buf = this.audioContext.createBuffer(1, float32.length, ctxRate);
-    buf.getChannelData(0).set(float32);
+    // Step 3: Push to accumulator
+    for (let i = 0; i < float32.length; i++) {
+      this.pcmAccumulator.push(float32[i]);
+    }
 
-    this.playbackQueue.push(buf);
+    audioLog(
+      `Chunk #${this._chunksReceived}: +${float32.length} samples, ` +
+      `accumulator: ${this.pcmAccumulator.length}, jitterReady: ${this.jitterReady}`
+    );
+
+    // Step 4: Check jitter buffer threshold
+    if (!this.jitterReady) {
+      const samplesNeeded = Math.floor(ctxRate * JITTER_BUFFER_MS / 1000);
+      if (this.pcmAccumulator.length >= samplesNeeded) {
+        this.jitterReady = true;
+        audioLog(
+          `Jitter buffer ready (${this.pcmAccumulator.length}/${samplesNeeded} samples)`
+        );
+      } else {
+        return;
+      }
+    }
+
+    // Step 5: Drain into scheduled buffers
+    this.drainAccumulator();
+  }
+
+  /**
+   * Drain the accumulator into consolidated AudioBuffers and schedule them.
+   */
+  private drainAccumulator() {
+    if (!this.audioContext || this.pcmAccumulator.length === 0) return;
+
+    const ctxRate = this.audioContext.sampleRate;
+    const consolidationSamples = Math.floor(ctxRate * CONSOLIDATION_MS / 1000);
+
+    while (this.pcmAccumulator.length >= consolidationSamples) {
+      const raw = new Float32Array(
+        this.pcmAccumulator.splice(0, consolidationSamples)
+      );
+
+      let processed = raw;
+      if (this.needsFadeIn) {
+        processed = applyFadeIn(raw, FADE_SAMPLES);
+        this.needsFadeIn = false;
+        audioLog("Applied fade-in");
+      }
+
+      const buf = this.audioContext.createBuffer(1, processed.length, ctxRate);
+      buf.getChannelData(0).set(processed);
+      this.playbackQueue.push(buf);
+    }
+
     this.scheduleBuffers();
   }
 
+  /**
+   * Flush remaining accumulated samples with a fade-out.
+   * Called when no new audio arrives for SILENCE_TIMEOUT_MS.
+   */
+  private flushAccumulator() {
+    if (!this.audioContext || this.pcmAccumulator.length === 0) {
+      this.checkPlaybackIdle();
+      return;
+    }
+
+    const ctxRate = this.audioContext.sampleRate;
+    let chunk = new Float32Array(this.pcmAccumulator.splice(0));
+
+    if (this.needsFadeIn) {
+      chunk = applyFadeIn(chunk, FADE_SAMPLES);
+      this.needsFadeIn = false;
+    }
+
+    chunk = applyFadeOut(chunk, FADE_SAMPLES);
+    audioLog(`Silence flush: ${chunk.length} samples with fade-out`);
+
+    const buf = this.audioContext.createBuffer(1, chunk.length, ctxRate);
+    buf.getChannelData(0).set(chunk);
+    this.playbackQueue.push(buf);
+    this.scheduleBuffers();
+
+    this.needsFadeIn = true;
+  }
+
+  private resetSilenceTimer() {
+    if (this.silenceTimer) clearTimeout(this.silenceTimer);
+    this.silenceTimer = setTimeout(() => {
+      this.flushAccumulator();
+    }, SILENCE_TIMEOUT_MS);
+  }
+
+  /**
+   * Schedule all queued AudioBuffers for gapless playback.
+   */
   private scheduleBuffers() {
     if (!this.audioContext || this.playbackQueue.length === 0) return;
 
     const now = this.audioContext.currentTime;
 
     if (!this.isPlaying || this.nextPlayTime < now) {
-      this.nextPlayTime = now + SCHEDULE_AHEAD;
+      const gap = now - this.nextPlayTime;
+
+      if (gap > LARGE_GAP_THRESHOLD_S || !this.isPlaying) {
+        this.nextPlayTime = now + SCHEDULE_AHEAD_S;
+        audioLog(`Timeline reset (gap: ${(gap * 1000).toFixed(0)}ms) → lead: ${SCHEDULE_AHEAD_S * 1000}ms`);
+      } else {
+        this.nextPlayTime = now + SMALL_GAP_LEAD_S;
+        audioLog(`Small gap bridge (${(gap * 1000).toFixed(0)}ms) → lead: ${SMALL_GAP_LEAD_S * 1000}ms`);
+      }
     }
 
     this.isPlaying = true;
@@ -318,6 +497,7 @@ export class AudioEngine {
       src.connect(this.audioContext.destination);
       src.start(this.nextPlayTime);
       this.nextPlayTime += buf.duration;
+      this._buffersScheduled++;
 
       this.scheduledSources.push(src);
 
@@ -330,12 +510,27 @@ export class AudioEngine {
           this.playbackQueue.length === 0
         ) {
           this.isPlaying = false;
+          this.checkPlaybackIdle();
         }
       };
     }
   }
 
+  /**
+   * Immediately stop all playback and reset the pipeline.
+   */
   flush() {
+    audioLog("flush() — clearing entire pipeline");
+
+    this.pcmAccumulator = [];
+    this.jitterReady = false;
+    this.needsFadeIn = true;
+
+    if (this.silenceTimer) {
+      clearTimeout(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+
     this.playbackQueue = [];
 
     for (const src of this.scheduledSources) {
@@ -349,17 +544,22 @@ export class AudioEngine {
 
     this.isPlaying = false;
     this.nextPlayTime = 0;
+    this._chunksReceived = 0;
+    this._buffersScheduled = 0;
   }
 
   get isOutputPlaying() {
     return this.isPlaying;
   }
 
+  // =================================================================
+  // Teardown
+  // =================================================================
+
   destroy() {
     this.stopMic();
     this.flush();
 
-    // Remove unlock listeners
     if (this._unlockBound) {
       const events = ["touchstart", "touchend", "mousedown", "click", "keydown"];
       events.forEach((e) =>
@@ -374,9 +574,11 @@ export class AudioEngine {
     }
   }
 
-  // --- Audio processing helpers ---
+  // =================================================================
+  // Mic audio processing helpers
+  // =================================================================
 
-  private downsample(
+  private downsampleMic(
     input: Float32Array,
     inputRate: number,
     outputRate: number
@@ -414,14 +616,10 @@ export class AudioEngine {
   }
 }
 
-// -----------------------------------------------
+// =================================================================
 // Standalone audio utilities
-// -----------------------------------------------
+// =================================================================
 
-/**
- * Resample audio using linear interpolation.
- * Works for both upsampling and downsampling.
- */
 function resample(
   input: Float32Array,
   inputRate: number,
@@ -444,23 +642,21 @@ function resample(
   return output;
 }
 
-/**
- * Apply a short cosine fade-in/fade-out ramp to chunk boundaries.
- */
-function applyBoundaryFade(
-  samples: Float32Array,
-  fadeSamples: number
-): Float32Array {
+function applyFadeIn(samples: Float32Array, fadeSamples: number): Float32Array {
   const out = new Float32Array(samples);
-  const len = out.length;
-  const fade = Math.min(fadeSamples, Math.floor(len / 2));
-
+  const fade = Math.min(fadeSamples, Math.floor(out.length / 2));
   for (let i = 0; i < fade; i++) {
-    const t = i / fade;
-    const gain = 0.5 * (1 - Math.cos(Math.PI * t));
-    out[i] *= gain;
-    out[len - 1 - i] *= gain;
+    out[i] *= 0.5 * (1 - Math.cos(Math.PI * (i / fade)));
   }
+  return out;
+}
 
+function applyFadeOut(samples: Float32Array, fadeSamples: number): Float32Array {
+  const out = new Float32Array(samples);
+  const fade = Math.min(fadeSamples, Math.floor(out.length / 2));
+  const len = out.length;
+  for (let i = 0; i < fade; i++) {
+    out[len - 1 - i] *= 0.5 * (1 - Math.cos(Math.PI * (i / fade)));
+  }
   return out;
 }

@@ -1,5 +1,3 @@
-// alisa/src/app/page.tsx
-
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -84,6 +82,29 @@ async function checkMicAccess(): Promise<
         "Your browser doesn't support microphone access. Please use Chrome, Firefox, or Safari.",
     };
   }
+
+  // First try the Permissions API (no mic acquire needed).
+  // Falls back to a real getUserMedia if Permissions API isn't available.
+  try {
+    if (navigator.permissions) {
+      const perm = await navigator.permissions.query({
+        name: "microphone" as PermissionName,
+      });
+      if (perm.state === "granted") return { ok: true };
+      if (perm.state === "denied")
+        return {
+          ok: false,
+          reason:
+            "Microphone access was denied. Please allow it in your browser settings.",
+        };
+      // "prompt" — fall through to getUserMedia to trigger the prompt
+    }
+  } catch {
+    // Permissions API not supported (e.g. Firefox) — fall through
+  }
+
+  // Fallback: actually acquire mic to trigger the prompt, then release.
+  // This is unavoidable on browsers without Permissions API support.
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     stream.getTracks().forEach((t) => t.stop());
@@ -296,6 +317,9 @@ export default function Page() {
 
     setLeaving(true);
 
+    // Kill Vanta WebGL to free GPU/CPU for audio processing
+    window.dispatchEvent(new Event("alisa:session-start"));
+
     try {
       const res = await fetch("/api/session/start", {
         method: "POST",
@@ -346,6 +370,10 @@ export default function Page() {
 
   const handleRetry = useCallback(async () => {
     setLeaving(true);
+
+    // Kill Vanta WebGL to free GPU/CPU for audio processing
+    window.dispatchEvent(new Event("alisa:session-start"));
+
     try {
       const res = await fetch("/api/session/start", {
         method: "POST",
@@ -393,17 +421,15 @@ export default function Page() {
       {/* ====== HEADING — fades out when leaving ====== */}
       <div
         className={cn(
-          "absolute left-1/2 z-10 -translate-x-1/2 text-center px-4",
-          // Push heading up so it doesn't collide with the orb on short screens
-          "top-[8%] sm:top-[16%] md:top-[18%]",
+          "absolute top-[18%] left-1/2 z-10 -translate-x-1/2 text-center",
           "transition-all duration-500 ease-out",
           leaving && "opacity-0 -translate-y-8 pointer-events-none"
         )}
       >
-        <h1 className="text-2xl font-bold tracking-tight text-zinc-800 sm:text-4xl md:text-5xl">
+        <h1 className="text-4xl font-bold tracking-tight text-zinc-800 sm:text-5xl">
           Learn by talking
         </h1>
-        <p className="mt-1.5 sm:mt-3 max-w-[260px] sm:max-w-md mx-auto text-xs sm:text-base text-zinc-500">
+        <p className="mt-3 max-w-md text-zinc-500">
           Start a voice conversation with your AI learning companion
         </p>
       </div>
@@ -412,8 +438,6 @@ export default function Page() {
       <div
         className={cn(
           "relative z-10 flex flex-col items-center",
-          // Nudge center content up slightly on mobile so it doesn't crowd the bottom docs
-          "-mt-8 sm:mt-0",
           "transition-opacity duration-300",
           wbOpen && connected && "opacity-0 pointer-events-none"
         )}
@@ -448,7 +472,7 @@ export default function Page() {
         {/* Session controls — fade in below orb */}
         <div
           className={cn(
-            "mt-10 sm:mt-13 flex flex-col items-center gap-3 sm:gap-4",
+            "mt-10 flex flex-col items-center gap-4",
             "transition-all duration-300 delay-150",
             showCenterOrb
               ? "opacity-100 translate-y-0"
@@ -458,7 +482,7 @@ export default function Page() {
           <div className="flex items-center gap-3">
             <button
               onClick={handleEnd}
-              className="flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-all hover:bg-red-600 active:scale-95"
+              className="flex h-14 w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-all hover:bg-red-600 active:scale-95"
               title="End session"
             >
               <PhoneOff className="h-5 w-5" />
@@ -467,7 +491,7 @@ export default function Page() {
             <button
               onClick={() => setWbOpenAndNotify(!wbOpen)}
               className={cn(
-                "flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border transition-all",
+                "flex h-11 w-11 items-center justify-center rounded-full border transition-all",
                 wbOpen
                   ? "border-violet-300 bg-violet-50 text-violet-600"
                   : "border-white/40 bg-white/20 text-zinc-600 backdrop-blur-sm hover:bg-white/40"
@@ -495,17 +519,14 @@ export default function Page() {
       {/* ====== STUDY MATERIALS — slides down when leaving ====== */}
       <div
         className={cn(
-          "absolute bottom-0 left-0 right-0 z-10",
-          "flex flex-col items-center gap-2 sm:gap-5",
-          "px-3 sm:px-6 pb-3 sm:pb-10",
+          "absolute bottom-0 left-0 right-0 z-10 flex flex-col items-center gap-5 px-6 pb-10",
           "transition-all duration-500 ease-out",
           leaving && "translate-y-full opacity-0 pointer-events-none"
         )}
       >
-        {/* Divider label */}
         <div className="flex w-full max-w-md items-center gap-4">
           <div className="h-px flex-1 bg-zinc-700/30" />
-          <span className="text-[10px] sm:text-xs font-medium uppercase tracking-wider text-zinc-700">
+          <span className="text-xs font-medium uppercase tracking-wider text-zinc-700">
             Study Materials
           </span>
           <div className="h-px flex-1 bg-zinc-700/30" />
@@ -560,8 +581,8 @@ export default function Page() {
 
       {/* ====== CAMERA UI OVERLAY ====== */}
       {session.showCameraUI && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 sm:p-6 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+          <div className="mx-4 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl">
             <p className="mb-4 text-sm text-zinc-600">
               {session.cameraUIMessage}
             </p>
@@ -598,7 +619,7 @@ export default function Page() {
 
       {/* ====== ERROR OVERLAY (mid-session disconnect) ====== */}
       {errored && wasConnectedRef.current && (
-        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-white/80 backdrop-blur-sm px-6">
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-white/80 backdrop-blur-sm">
           <AlertCircle className="h-10 w-10 text-red-500" />
           <p className="max-w-xs text-center text-sm text-red-600">
             {session.error || "Connection lost"}
@@ -662,15 +683,15 @@ function InlineUploadButton({
 
   return (
     <div className="animate-in fade-in slide-in-from-bottom-3 duration-300">
-      <div className="flex items-center gap-2 rounded-2xl border border-white/40 bg-white/70 px-3 sm:px-4 py-2.5 sm:py-3 shadow-lg backdrop-blur-sm">
-        <p className="max-w-[120px] sm:max-w-[160px] text-[11px] sm:text-xs text-zinc-500">{message}</p>
+      <div className="flex items-center gap-2 rounded-2xl border border-white/40 bg-white/70 px-4 py-3 shadow-lg backdrop-blur-sm">
+        <p className="max-w-[160px] text-xs text-zinc-500">{message}</p>
         <label
           className={cn(
-            "flex cursor-pointer items-center gap-1.5 sm:gap-2 rounded-xl bg-blue-500 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-blue-600",
+            "flex cursor-pointer items-center gap-2 rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600",
             disabled && "pointer-events-none opacity-50"
           )}
         >
-          <Upload className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          <Upload className="h-4 w-4" />
           Upload
           <input
             type="file"
@@ -715,8 +736,8 @@ function UploadToast({
     status === "indexing";
 
   return (
-    <div className="fixed left-1/2 top-14 z-40 -translate-x-1/2 animate-in fade-in slide-in-from-top-2 duration-200 px-4 w-full max-w-sm sm:w-auto sm:max-w-none sm:px-0">
-      <div className="flex items-center gap-2.5 rounded-xl border border-white/40 bg-white/80 px-3 sm:px-4 py-2 sm:py-2.5 shadow-lg backdrop-blur-sm">
+    <div className="fixed left-1/2 top-14 z-40 -translate-x-1/2 animate-in fade-in slide-in-from-top-2 duration-200">
+      <div className="flex items-center gap-2.5 rounded-xl border border-white/40 bg-white/80 px-4 py-2.5 shadow-lg backdrop-blur-sm">
         {active && (
           <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
         )}
@@ -727,11 +748,11 @@ function UploadToast({
           <AlertCircle className="h-4 w-4 text-red-500" />
         )}
         <div className="flex flex-col">
-          <span className={cn("text-xs sm:text-sm font-medium", cfg.color)}>
+          <span className={cn("text-sm font-medium", cfg.color)}>
             {cfg.label}
           </span>
           {status === "error" && error && (
-            <span className="text-[10px] sm:text-xs text-red-400">{error}</span>
+            <span className="text-xs text-red-400">{error}</span>
           )}
         </div>
         {!active && (
