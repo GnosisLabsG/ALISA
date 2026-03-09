@@ -2,17 +2,18 @@
 //
 // Manages mic capture (16kHz PCM → base64) and audio playback (24kHz PCM).
 //
-// Playback pipeline (v2.1 — smooth + reliable):
+// Playback pipeline (v2.2 — ring buffer):
 //   1. Incoming PCM chunks decoded + resampled
-//   2. Jitter buffer accumulates before first playback
-//   3. Consolidation into ~100ms AudioBuffers
-//   4. Smart fading at speech boundaries only
-//   5. Soft gap recovery for small gaps
-//   6. Accumulator cap prevents unbounded memory growth
+//   2. Pushed into a fixed-capacity RingBuffer (O(1), no GC pressure)
+//   3. Jitter buffer waits for ~150ms before first playback
+//   4. Consolidation drains ~100ms blocks from the ring buffer
+//   5. Smart fading at speech boundaries only
+//   6. Soft gap recovery for small scheduling gaps
+//   7. Ring buffer auto-drops oldest samples on overflow (backpressure)
 //
 // Reliability:
 //   - latencyHint: "playback" for consistent scheduling on mobile
-//   - Page Visibility API: mic paused when tab hidden, resumed on return
+//   - Page Visibility API: mic muted when tab hidden, resumed on return
 //   - iOS AudioContext unlock via user gesture listeners
 //   - ScriptProcessorNode fallback if AudioWorklet fails
 
@@ -30,6 +31,7 @@ import {
   MAX_ACCUMULATOR_MS,
   AUDIO_DEBUG,
 } from "@/lib/constants";
+import { RingBuffer } from "./ring-buffer";
 
 type AudioChunkHandler = (base64: string) => void;
 
@@ -67,12 +69,11 @@ export class AudioEngine {
   private isPlaying = false;
   private _isMicActive = false;
 
-  // --- Jitter buffer ---
-  private pcmAccumulator: number[] = [];
+  // --- Ring buffer accumulator ---
+  private ringBuffer: RingBuffer | null = null;
   private jitterReady = false;
   private needsFadeIn = true;
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
-  private maxAccumulatorSamples = 0; // computed after init from context rate
 
   // --- Playback-complete callback ---
   private _onPlaybackIdle: (() => void) | null = null;
@@ -81,11 +82,11 @@ export class AudioEngine {
   // --- Stats ---
   private _chunksReceived = 0;
   private _buffersScheduled = 0;
+  private _samplesDropped = 0;
 
   // --- Visibility handling ---
   private _visibilityHandler: (() => void) | null = null;
   private _micWasActiveBeforeHide = false;
-  private _savedOnAudioChunk: AudioChunkHandler | null = null;
 
   // iOS unlock
   private _unlockBound: (() => void) | null = null;
@@ -108,7 +109,7 @@ export class AudioEngine {
 
   get hasPendingAudio(): boolean {
     return (
-      this.pcmAccumulator.length > 0 ||
+      (this.ringBuffer?.length ?? 0) > 0 ||
       this.playbackQueue.length > 0 ||
       this.scheduledSources.length > 0
     );
@@ -118,11 +119,13 @@ export class AudioEngine {
     if (!this.hasPendingAudio && !this._playbackIdleFired) {
       this._playbackIdleFired = true;
       audioLog(
-        `Playback idle — ${this._chunksReceived} chunks received, ` +
-        `${this._buffersScheduled} buffers scheduled this burst`
+        `Playback idle — ${this._chunksReceived} chunks, ` +
+        `${this._buffersScheduled} buffers, ` +
+        `${this._samplesDropped} samples dropped`
       );
       this._chunksReceived = 0;
       this._buffersScheduled = 0;
+      this._samplesDropped = 0;
       this._onPlaybackIdle?.();
     }
   }
@@ -160,22 +163,20 @@ export class AudioEngine {
   async init() {
     const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-    // Use "playback" latencyHint for consistent scheduling.
-    // This gives the browser larger internal buffers, reducing
-    // glitches on mobile at the cost of ~150ms extra latency —
-    // imperceptible for AI voice output.
+    // "playback" hint = larger internal buffers = fewer glitches on mobile
     this.audioContext = new Ctx({ latencyHint: "playback" });
 
-    // Compute accumulator cap based on actual context sample rate
-    this.maxAccumulatorSamples = Math.floor(
+    // Create ring buffer sized to MAX_ACCUMULATOR_MS at context sample rate
+    const ringCapacity = Math.floor(
       this.audioContext.sampleRate * MAX_ACCUMULATOR_MS / 1000
     );
+    this.ringBuffer = new RingBuffer(ringCapacity);
 
     console.log(
       `[AudioEngine] Created context at ${this.audioContext.sampleRate}Hz, ` +
       `state: ${this.audioContext.state}, ` +
       `baseLatency: ${this.audioContext.baseLatency?.toFixed(3) ?? "N/A"}s, ` +
-      `accumulatorCap: ${this.maxAccumulatorSamples} samples`
+      `ringBuffer: ${ringCapacity} samples (${MAX_ACCUMULATOR_MS}ms)`
     );
 
     this.installUnlockListeners();
@@ -228,10 +229,6 @@ export class AudioEngine {
 
   // =================================================================
   // Page Visibility Handling
-  //
-  // On mobile, switching tabs or locking the screen can suspend the
-  // AudioContext and cause mic audio to be garbage or silent.
-  // We proactively mute mic tracks when hidden and resume on return.
   // =================================================================
 
   private installVisibilityHandler() {
@@ -251,7 +248,6 @@ export class AudioEngine {
   private onPageHidden() {
     audioLog("Page hidden — muting mic tracks");
 
-    // Mute mic tracks instead of fully stopping (keeps stream alive)
     this._micWasActiveBeforeHide = this._isMicActive;
     if (this.micStream) {
       this.micStream.getAudioTracks().forEach((t) => {
@@ -263,14 +259,12 @@ export class AudioEngine {
   private onPageVisible() {
     audioLog("Page visible — resuming");
 
-    // Resume AudioContext (may have been suspended by OS)
     if (this.audioContext?.state === "suspended") {
       this.audioContext.resume().then(() => {
         audioLog(`Context resumed on visibility, state: ${this.audioContext?.state}`);
       }).catch(() => {});
     }
 
-    // Unmute mic tracks
     if (this._micWasActiveBeforeHide && this.micStream) {
       this.micStream.getAudioTracks().forEach((t) => {
         t.enabled = true;
@@ -279,10 +273,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Whether the page is currently visible.
-   * Useful for the session hook to decide if reconnection UI should show.
-   */
   get isPageVisible(): boolean {
     return typeof document !== "undefined"
       ? document.visibilityState === "visible"
@@ -297,7 +287,6 @@ export class AudioEngine {
     if (!this.audioContext) throw new Error("AudioEngine not initialized");
 
     this.onAudioChunk = onChunk;
-    this._savedOnAudioChunk = onChunk;
 
     if (this.audioContext.state === "suspended") {
       try {
@@ -338,8 +327,7 @@ export class AudioEngine {
 
     this._isMicActive = true;
 
-    // If page is already hidden when mic starts (edge case during reconnect),
-    // mute immediately
+    // If page already hidden when mic starts (reconnect edge case)
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
       this.micStream.getAudioTracks().forEach((t) => {
         t.enabled = false;
@@ -414,7 +402,6 @@ export class AudioEngine {
     this.micSource = null;
     this.micStream = null;
     this.onAudioChunk = null;
-    this._savedOnAudioChunk = null;
     this._isMicActive = false;
     this._micWasActiveBeforeHide = false;
     this._spBuffer = [];
@@ -425,7 +412,7 @@ export class AudioEngine {
   // =================================================================
 
   playAudio(pcmData: ArrayBuffer) {
-    if (!this.audioContext) return;
+    if (!this.audioContext || !this.ringBuffer) return;
 
     if (this.audioContext.state === "suspended") {
       this.audioContext.resume().catch(() => {});
@@ -448,51 +435,47 @@ export class AudioEngine {
       float32 = resample(float32, PLAYBACK_SAMPLE_RATE, ctxRate);
     }
 
-    // Push to accumulator
-    for (let i = 0; i < float32.length; i++) {
-      this.pcmAccumulator.push(float32[i]);
-    }
-
-    // --- Accumulator backpressure ---
-    // If Gemini sends faster than we can play, cap the accumulator
-    // by dropping oldest samples. This prevents unbounded memory growth.
-    if (this.maxAccumulatorSamples > 0 && this.pcmAccumulator.length > this.maxAccumulatorSamples) {
-      const excess = this.pcmAccumulator.length - this.maxAccumulatorSamples;
-      this.pcmAccumulator.splice(0, excess);
-      audioLog(`Accumulator capped — dropped ${excess} oldest samples`);
+    // Push to ring buffer — overflow auto-drops oldest samples
+    const dropped = this.ringBuffer.push(float32);
+    if (dropped > 0) {
+      this._samplesDropped += dropped;
+      audioLog(`Ring buffer overflow — dropped ${dropped} oldest samples`);
     }
 
     audioLog(
       `Chunk #${this._chunksReceived}: +${float32.length} samples, ` +
-      `accumulator: ${this.pcmAccumulator.length}, jitterReady: ${this.jitterReady}`
+      `ring: ${this.ringBuffer.length}/${this.ringBuffer.capacity}, ` +
+      `jitterReady: ${this.jitterReady}`
     );
 
     // Jitter buffer threshold
     if (!this.jitterReady) {
       const samplesNeeded = Math.floor(ctxRate * JITTER_BUFFER_MS / 1000);
-      if (this.pcmAccumulator.length >= samplesNeeded) {
+      if (this.ringBuffer.length >= samplesNeeded) {
         this.jitterReady = true;
         audioLog(
-          `Jitter buffer ready (${this.pcmAccumulator.length}/${samplesNeeded} samples)`
+          `Jitter buffer ready (${this.ringBuffer.length}/${samplesNeeded} samples)`
         );
       } else {
         return;
       }
     }
 
-    this.drainAccumulator();
+    this.drainRingBuffer();
   }
 
-  private drainAccumulator() {
-    if (!this.audioContext || this.pcmAccumulator.length === 0) return;
+  /**
+   * Drain consolidation-sized blocks from the ring buffer and schedule them.
+   */
+  private drainRingBuffer() {
+    if (!this.audioContext || !this.ringBuffer) return;
 
     const ctxRate = this.audioContext.sampleRate;
     const consolidationSamples = Math.floor(ctxRate * CONSOLIDATION_MS / 1000);
 
-    while (this.pcmAccumulator.length >= consolidationSamples) {
-      const raw = new Float32Array(
-        this.pcmAccumulator.splice(0, consolidationSamples)
-      );
+    while (this.ringBuffer.length >= consolidationSamples) {
+      const raw = this.ringBuffer.drain(consolidationSamples);
+      if (!raw) break;
 
       let processed = raw;
       if (this.needsFadeIn) {
@@ -509,14 +492,23 @@ export class AudioEngine {
     this.scheduleBuffers();
   }
 
-  private flushAccumulator() {
-    if (!this.audioContext || this.pcmAccumulator.length === 0) {
+  /**
+   * Flush remaining ring buffer samples with a fade-out.
+   * Called on silence timeout (no new audio for SILENCE_TIMEOUT_MS).
+   */
+  private flushRingBuffer() {
+    if (!this.audioContext || !this.ringBuffer || this.ringBuffer.length === 0) {
       this.checkPlaybackIdle();
       return;
     }
 
     const ctxRate = this.audioContext.sampleRate;
-    let chunk = new Float32Array(this.pcmAccumulator.splice(0));
+    let chunk = this.ringBuffer.drainAll();
+
+    if (chunk.length === 0) {
+      this.checkPlaybackIdle();
+      return;
+    }
 
     if (this.needsFadeIn) {
       chunk = applyFadeIn(chunk, FADE_SAMPLES);
@@ -537,7 +529,7 @@ export class AudioEngine {
   private resetSilenceTimer() {
     if (this.silenceTimer) clearTimeout(this.silenceTimer);
     this.silenceTimer = setTimeout(() => {
-      this.flushAccumulator();
+      this.flushRingBuffer();
     }, SILENCE_TIMEOUT_MS);
   }
 
@@ -589,7 +581,7 @@ export class AudioEngine {
   flush() {
     audioLog("flush() — clearing entire pipeline");
 
-    this.pcmAccumulator = [];
+    this.ringBuffer?.clear();
     this.jitterReady = false;
     this.needsFadeIn = true;
 
@@ -613,6 +605,7 @@ export class AudioEngine {
     this.nextPlayTime = 0;
     this._chunksReceived = 0;
     this._buffersScheduled = 0;
+    this._samplesDropped = 0;
   }
 
   get isOutputPlaying() {
@@ -627,13 +620,11 @@ export class AudioEngine {
     this.stopMic();
     this.flush();
 
-    // Remove visibility handler
     if (this._visibilityHandler) {
       document.removeEventListener("visibilitychange", this._visibilityHandler);
       this._visibilityHandler = null;
     }
 
-    // Remove unlock listeners
     if (this._unlockBound) {
       const events = ["touchstart", "touchend", "mousedown", "click", "keydown"];
       events.forEach((e) =>
@@ -641,6 +632,8 @@ export class AudioEngine {
       );
       this._unlockBound = null;
     }
+
+    this.ringBuffer = null;
 
     if (this.audioContext) {
       this.audioContext.close();
