@@ -10,6 +10,7 @@
 //     stale connection detection when no messages arrive for too long
 //   - Page visibility-aware: immediate health check when tab returns
 //   - Fast base64 decode via lookup table (avoids atob + charCodeAt loop)
+//   - Context-only updates via sendContextUpdate (prevents duplicate responses)
 
 import type {
   GeminiLiveConfig,
@@ -440,17 +441,47 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
-  sendText(text: string, role: "user" | "model" = "user") {
+  sendText(text: string, role: "user" | "model" = "user", turnComplete = true) {
     const msg: ClientContentMessage = {
       clientContent: {
         turns: [{ role, parts: [{ text }] }],
-        turnComplete: true,
+        turnComplete,
       },
     };
 
     if (this.toolCallPending) {
       console.log(
         `[GeminiLive] Queuing sendText during tool call: "${text.slice(0, 60)}..."`
+      );
+      this._pendingMessages.push(msg);
+      return;
+    }
+
+    this.send(msg);
+  }
+
+  /**
+   * Send a context-only update that should NOT trigger a spoken response.
+   *
+   * Strategy: send as a completed user+model exchange so Gemini ingests
+   * the context without treating it as a new user turn that needs a reply.
+   *
+   * Use for: whiteboard state, upload events, edit notifications.
+   */
+  sendContextUpdate(text: string) {
+    const msg: ClientContentMessage = {
+      clientContent: {
+        turns: [
+          { role: "user", parts: [{ text }] },
+          { role: "model", parts: [{ text: "[acknowledged]" }] },
+        ],
+        turnComplete: true,
+      },
+    };
+
+    if (this.toolCallPending) {
+      console.log(
+        `[GeminiLive] Queuing context update during tool call: "${text.slice(0, 60)}..."`
       );
       this._pendingMessages.push(msg);
       return;

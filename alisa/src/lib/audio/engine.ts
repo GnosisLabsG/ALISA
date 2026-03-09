@@ -16,6 +16,8 @@
 //   - Page Visibility API: mic muted when tab hidden, resumed on return
 //   - iOS AudioContext unlock via user gesture listeners
 //   - ScriptProcessorNode fallback if AudioWorklet fails
+//   - Capture gating: mic frames silently dropped during AI playback
+//     to prevent echo from triggering false barge-ins
 
 import {
   MIC_SAMPLE_RATE,
@@ -79,6 +81,13 @@ export class AudioEngine {
   private _onPlaybackIdle: (() => void) | null = null;
   private _playbackIdleFired = true;
 
+  // --- Capture gating ---
+  // When true, mic audio frames are silently dropped (not sent to callback).
+  // The mic stream stays alive so VolumeMonitor still works.
+  // Used to prevent echo from AI playback triggering false barge-ins.
+  private _captureGated = false;
+  private _gatedFrameCount = 0;
+
   // --- Stats ---
   private _chunksReceived = 0;
   private _buffersScheduled = 0;
@@ -101,6 +110,28 @@ export class AudioEngine {
 
   get micSourceNode() {
     return this.micSource;
+  }
+
+  get captureGated() {
+    return this._captureGated;
+  }
+
+  /**
+   * Enable/disable capture gating.
+   * When gated, mic audio frames are silently dropped — the mic stream
+   * stays alive so VolumeMonitor and the audio pipeline remain intact.
+   */
+  setCaptureGated(gated: boolean) {
+    if (this._captureGated === gated) return;
+    this._captureGated = gated;
+
+    if (gated) {
+      this._gatedFrameCount = 0;
+      audioLog("Capture gated — mic frames will be dropped");
+    } else {
+      audioLog(`Capture ungated — dropped ${this._gatedFrameCount} frames while gated`);
+      this._gatedFrameCount = 0;
+    }
   }
 
   set onPlaybackIdle(cb: (() => void) | null) {
@@ -346,6 +377,11 @@ export class AudioEngine {
 
     (this.micNode as AudioWorkletNode).port.onmessage = (e) => {
       if (e.data.type === "audio" && this.onAudioChunk) {
+        // Gate check: silently drop frames during AI playback
+        if (this._captureGated) {
+          this._gatedFrameCount++;
+          return;
+        }
         const base64 = this.arrayBufferToBase64(e.data.data);
         this.onAudioChunk(base64);
       }
@@ -371,6 +407,12 @@ export class AudioEngine {
     sp.onaudioprocess = (e) => {
       const input = e.inputBuffer.getChannelData(0);
       if (!this.onAudioChunk) return;
+
+      // Gate check: silently drop frames during AI playback
+      if (this._captureGated) {
+        this._gatedFrameCount++;
+        return;
+      }
 
       const downsampled = this.downsampleMic(input, inputRate, MIC_SAMPLE_RATE);
       const pcm = this.floatToInt16(downsampled);
@@ -404,6 +446,8 @@ export class AudioEngine {
     this.onAudioChunk = null;
     this._isMicActive = false;
     this._micWasActiveBeforeHide = false;
+    this._captureGated = false;
+    this._gatedFrameCount = 0;
     this._spBuffer = [];
   }
 

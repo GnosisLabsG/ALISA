@@ -9,6 +9,11 @@
 //   - Deferred idle: aiState stays "speaking" until audio fully drains
 //   - Visibility-aware: checks connection health when tab returns
 //   - WebSocket health monitoring via client.isHealthy
+//   - Context message queue: system notifications are queued during AI
+//     speech and flushed as context-only updates (prevents duplicate responses)
+//   - Capture gating: mic frames dropped during AI playback to prevent
+//     echo from triggering false barge-ins
+//   - Turn-complete dedup: ignores rapid duplicate turn_complete events
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -34,6 +39,11 @@ import {
   RECONNECT_CODES,
   TOOL_CALL_TIMEOUT_MS,
 } from "@/lib/constants";
+
+// Minimum interval between turn_complete events to be considered distinct.
+// If two arrive within this window with no new user input in between,
+// the second is treated as a duplicate and ignored.
+const TURN_COMPLETE_DEDUP_MS = 600;
 
 // -----------------------------------------------
 // Whiteboard serializer
@@ -128,9 +138,18 @@ export function useLiveSession(): UseLiveSessionReturn {
   const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const whiteboardOpenRef = useRef(false);
 
+  // Queue for context-only messages (whiteboard state, uploads, edits).
+  // These are flushed when aiState returns to "idle" to avoid
+  // triggering duplicate spoken responses from Gemini.
+  const pendingContextQueue = useRef<string[]>([]);
+
+  // Turn-complete deduplication: timestamp of last processed turn_complete.
+  // If another arrives within TURN_COMPLETE_DEDUP_MS without new user
+  // input in between, it's ignored as a duplicate.
+  const lastTurnCompleteAt = useRef(0);
+  const hadUserInputSinceLastTurn = useRef(false);
+
   // Ref-backed aiState: avoids redundant React re-renders.
-  // setAiState("speaking") is called on every audio chunk (~10/sec),
-  // but React only needs to know when the value actually CHANGES.
   const aiStateRef = useRef<LiveSessionState["aiState"]>("idle");
   const setAiStateDeduped = useCallback((next: LiveSessionState["aiState"]) => {
     if (aiStateRef.current !== next) {
@@ -156,7 +175,6 @@ export function useLiveSession(): UseLiveSessionReturn {
   const turnCompleteRef = useRef(false);
 
   // Throttled mic level: avoids 60fps React re-renders from VolumeMonitor.
-  // Quantize to steps of 0.05 so only visible changes trigger re-renders.
   const lastMicLevelRef = useRef(0);
   const setMicLevelThrottled = useCallback((raw: number) => {
     const quantized = Math.round(raw * 20) / 20;
@@ -212,6 +230,69 @@ export function useLiveSession(): UseLiveSessionReturn {
     setShowUploadUI(false);
     setUploadUIMessage("");
   });
+
+  // -----------------------------------------------
+  // Capture gating helpers
+  // -----------------------------------------------
+
+  /**
+   * Gate mic capture — frames are silently dropped at the AudioEngine level.
+   * The mic stream stays alive so VolumeMonitor still works.
+   */
+  const gateMicCapture = useCallback(() => {
+    audioRef.current?.setCaptureGated(true);
+  }, []);
+
+  /**
+   * Ungate mic capture — frames resume flowing to Gemini.
+   */
+  const ungateMicCapture = useCallback(() => {
+    audioRef.current?.setCaptureGated(false);
+  }, []);
+
+  // -----------------------------------------------
+  // Context message queue helpers
+  // -----------------------------------------------
+
+  const flushContextQueue = useCallback(() => {
+    const client = clientRef.current;
+    if (!client || pendingContextQueue.current.length === 0) return;
+
+    const messages = pendingContextQueue.current.splice(0);
+    console.log(`[useLiveSession] Flushing ${messages.length} queued context message(s)`);
+
+    for (const text of messages) {
+      client.sendContextUpdate(text);
+    }
+  }, []);
+
+  const queueContextMessage = useCallback((text: string) => {
+    const client = clientRef.current;
+    if (!client || statusRef.current !== "connected") return;
+
+    if (aiStateRef.current === "idle") {
+      client.sendContextUpdate(text);
+    } else {
+      pendingContextQueue.current.push(text);
+      console.log(
+        `[useLiveSession] Queued context message (${pendingContextQueue.current.length} pending): "${text.slice(0, 60)}..."`
+      );
+    }
+  }, []);
+
+  // -----------------------------------------------
+  // Transition to idle (shared logic)
+  // -----------------------------------------------
+
+  /**
+   * Central place for all "AI is now idle" transitions.
+   * Ungates mic, flushes context queue, updates state.
+   */
+  const transitionToIdle = useCallback(() => {
+    setAiStateDeduped("idle");
+    ungateMicCapture();
+    flushContextQueue();
+  }, [setAiStateDeduped, ungateMicCapture, flushContextQueue]);
 
   // -----------------------------------------------
   // Tool call handler
@@ -766,7 +847,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       await newClient.connect(handle || undefined);
 
       if (handle) {
-        newClient.sendText(
+        newClient.sendContextUpdate(
           "[SYSTEM: Connection was briefly interrupted. Continue the conversation naturally where you left off.]"
         );
       } else {
@@ -847,6 +928,8 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "audio":
           setAiStateDeduped("speaking");
           turnCompleteRef.current = false;
+          // Gate mic capture while AI is speaking to prevent echo
+          gateMicCapture();
           audioRef.current?.playAudio(event.data);
           break;
 
@@ -857,17 +940,36 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "interrupted":
           turnCompleteRef.current = false;
           audioRef.current?.flush();
-          setAiStateDeduped("idle");
+          transitionToIdle();
           break;
 
-        case "turn_complete":
+        case "turn_complete": {
+          // --- Turn-complete deduplication ---
+          const now = Date.now();
+          const elapsed = now - lastTurnCompleteAt.current;
+
+          if (
+            elapsed < TURN_COMPLETE_DEDUP_MS &&
+            !hadUserInputSinceLastTurn.current
+          ) {
+            console.log(
+              `[useLiveSession] Ignoring duplicate turn_complete (${elapsed}ms since last, no user input)`
+            );
+            break;
+          }
+
+          lastTurnCompleteAt.current = now;
+          hadUserInputSinceLastTurn.current = false;
+
+          // --- Normal turn_complete handling ---
           if (audioRef.current?.hasPendingAudio) {
             turnCompleteRef.current = true;
           } else {
             turnCompleteRef.current = false;
-            setAiStateDeduped("idle");
+            transitionToIdle();
           }
           break;
+        }
 
         case "tool_call":
           handleToolCall(event.id, event.name, event.args);
@@ -876,7 +978,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "tool_call_cancelled":
           clientRef.current?.forceResetToolCallState();
           turnCompleteRef.current = false;
-          setAiStateDeduped("idle");
+          transitionToIdle();
           break;
 
         case "go_away":
@@ -897,7 +999,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
       }
     },
-    [handleToolCall, attemptReconnect, handleGoAwayReconnect, setAiStateDeduped]
+    [handleToolCall, attemptReconnect, handleGoAwayReconnect, setAiStateDeduped, transitionToIdle, gateMicCapture]
   );
 
   const handleEventRef = useRef(handleEvent);
@@ -950,6 +1052,9 @@ export function useLiveSession(): UseLiveSessionReturn {
       isReconnectingRef.current = false;
       goAwayReconnectRef.current = false;
       turnCompleteRef.current = false;
+      pendingContextQueue.current = [];
+      lastTurnCompleteAt.current = 0;
+      hadUserInputSinceLastTurn.current = false;
 
       const audio = new AudioEngine();
       await audio.init();
@@ -957,7 +1062,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       audio.onPlaybackIdle = () => {
         if (turnCompleteRef.current) {
           turnCompleteRef.current = false;
-          setAiStateDeduped("idle");
+          transitionToIdle();
         }
       };
 
@@ -986,6 +1091,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       await waitForTurnComplete(client, 15000);
 
       await audio.startMic((base64) => {
+        // Mark that user sent audio input (for turn_complete dedup)
+        hadUserInputSinceLastTurn.current = true;
         client.sendAudio(base64);
       });
 
@@ -995,7 +1102,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         volumeRef.current = vol;
       }
     },
-    [handleEvent, installVisibilityReconnect, setAiStateDeduped, setMicLevelThrottled]
+    [handleEvent, installVisibilityReconnect, transitionToIdle, setMicLevelThrottled]
   );
 
   // --- Start session ---
@@ -1062,6 +1169,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     isReconnectingRef.current = false;
     goAwayReconnectRef.current = false;
     turnCompleteRef.current = false;
+    pendingContextQueue.current = [];
+    lastTurnCompleteAt.current = 0;
+    hadUserInputSinceLastTurn.current = false;
     volumeRef.current?.stop();
     audioRef.current?.destroy();
     clientRef.current?.disconnect();
@@ -1092,6 +1202,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, [setAiStateDeduped]);
 
   const sendText = useCallback((text: string) => {
+    hadUserInputSinceLastTurn.current = true;
     clientRef.current?.sendText(text);
   }, []);
 
@@ -1114,14 +1225,14 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   const notifyWhiteboardState = useCallback((open: boolean) => {
     whiteboardOpenRef.current = open;
-    if (clientRef.current && statusRef.current === "connected") {
-      clientRef.current.sendText(
+    if (statusRef.current === "connected") {
+      queueContextMessage(
         open
           ? "[WHITEBOARD_STATE: OPENED] The student manually opened the whiteboard panel."
           : "[WHITEBOARD_STATE: CLOSED] The student manually closed the whiteboard panel."
       );
     }
-  }, []);
+  }, [queueContextMessage]);
 
   const updateWhiteboardInput = useCallback(
     (itemId: string, inputId: string, value: string) => {
@@ -1166,18 +1277,18 @@ export function useLiveSession(): UseLiveSessionReturn {
         )
       );
 
-      if (clientRef.current && statusRef.current === "connected") {
+      if (statusRef.current === "connected") {
         const truncatedOld = diff.removed.slice(0, 200);
         const truncatedNew = diff.added.slice(0, 200);
 
-        clientRef.current.sendText(
+        queueContextMessage(
           `[WHITEBOARD_EDIT: ${itemId}] The student edited a whiteboard section.\n` +
             `Changed: "${truncatedOld}${diff.removed.length > 200 ? "..." : ""}"\n` +
             `To: "${truncatedNew}${diff.added.length > 200 ? "..." : ""}"`
         );
       }
     },
-    []
+    [queueContextMessage]
   );
 
   // --- UI dismissals ---
@@ -1187,6 +1298,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const onImageCaptured = useCallback(
     (base64: string, mimeType: string) => {
       setShowCameraUI(false);
+      hadUserInputSinceLastTurn.current = true;
       clientRef.current?.sendImage(
         base64,
         mimeType,
@@ -1203,7 +1315,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
 
-    clientRef.current?.sendText(
+    queueContextMessage(
       `[UPLOAD_EVENT: STARTED] filename: "${file.name}"`
     );
 
@@ -1238,7 +1350,7 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setDocumentUploadStatus("done");
 
-      clientRef.current?.sendText(
+      queueContextMessage(
         `[UPLOAD_EVENT: COMPLETE] filename: "${result.title || result.fileName}", chunks: ${result.chunkCount}`
       );
 
@@ -1248,11 +1360,11 @@ export function useLiveSession(): UseLiveSessionReturn {
       setDocumentUploadStatus("error");
       setDocumentUploadError(msg);
 
-      clientRef.current?.sendText(
+      queueContextMessage(
         `[UPLOAD_EVENT: FAILED] filename: "${file.name}", error: "${msg}"`
       );
     }
-  }, []);
+  }, [queueContextMessage]);
 
   const clearUploadStatus = useCallback(() => {
     setDocumentUploadStatus(null);
