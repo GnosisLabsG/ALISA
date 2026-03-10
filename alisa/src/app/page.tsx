@@ -475,7 +475,7 @@ export default function Page() {
               <button
                 onClick={() => setWbOpenAndNotify(!wbOpen)}
                 className={cn(
-                  "flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border transition-all",
+                  "flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full border transition-all",
                   wbOpen
                     ? "border-violet-300 bg-violet-50 text-violet-600"
                     : "border-white/40 bg-white/20 text-zinc-600 backdrop-blur-sm hover:bg-white/40"
@@ -483,9 +483,9 @@ export default function Page() {
                 title={wbOpen ? "Hide whiteboard" : "Show whiteboard"}
               >
                 {wbOpen ? (
-                  <PanelRightClose className="h-4 w-4" />
+                  <PanelRightClose className="h-5 w-5" />
                 ) : (
-                  <PanelRightOpen className="h-4 w-4" />
+                  <PanelRightOpen className="h-5 w-5" />
                 )}
               </button>
             </div>

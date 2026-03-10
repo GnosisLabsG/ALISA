@@ -126,6 +126,9 @@
   body {
     @apply bg-background text-foreground;
   }
+  button {
+    cursor: pointer;
+  }
 }
 
 /* Hide scrollbar utility — used for horizontal document slider on mobile */
@@ -202,3 +205,4 @@
     transform: translateY(-8px);
   }
 }
+
