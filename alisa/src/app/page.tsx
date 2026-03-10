@@ -387,140 +387,149 @@ export default function Page() {
   const showCenterOrb = connected && !wbOpen;
 
   return (
-    <div className="relative flex min-h-dvh items-center justify-center overflow-hidden">
+    <div className="relative flex min-h-dvh flex-col overflow-hidden">
       <VantaFog />
 
-      {/* ====== HEADING — fades out when leaving ====== */}
+      {/* ====== LANDING LAYOUT — flex column that flows naturally ====== */}
       <div
         className={cn(
-          "absolute left-1/2 z-10 -translate-x-1/2 text-center px-4",
-          // Push heading up so it doesn't collide with the orb on short screens
-          "top-[8%] sm:top-[16%] md:top-[18%]",
-          "transition-all duration-500 ease-out",
-          leaving && "opacity-0 -translate-y-8 pointer-events-none"
+          "relative z-10 flex flex-1 flex-col items-center",
+          // When session is connected, switch to centered layout for the orb
+          connected && "justify-center"
         )}
       >
-        <h1 className="text-2xl font-bold tracking-tight text-zinc-800 sm:text-4xl md:text-5xl">
-          Learn by talking
-        </h1>
-        <p className="mt-1.5 sm:mt-3 max-w-[260px] sm:max-w-md mx-auto text-xs sm:text-base text-zinc-500">
-          Start a voice conversation with your AI learning companion
-        </p>
-      </div>
-
-      {/* ====== CENTER — StartButton ↔ VoiceOrb crossfade ====== */}
-      <div
-        className={cn(
-          "relative z-10 flex flex-col items-center",
-          // Nudge center content up slightly on mobile so it doesn't crowd the bottom docs
-          "-mt-8 sm:mt-0",
-          "transition-opacity duration-300",
-          wbOpen && connected && "opacity-0 pointer-events-none"
-        )}
-      >
-        <div className="grid place-items-center [&>*]:col-start-1 [&>*]:row-start-1">
-          <div
-            className={cn(
-              "transition-all duration-500",
-              connected && "opacity-0 scale-90 pointer-events-none"
-            )}
-          >
-            <StartButton
-              state={btnState}
-              onClick={handleStart}
-              disabled={isUploading || leaving}
-            />
-          </div>
-
-          <div
-            className={cn(
-              "transition-all duration-500",
-              !connected && "opacity-0 scale-90 pointer-events-none"
-            )}
-          >
-            <VoiceOrb
-              aiState={session.aiState}
-              micLevel={session.micLevel}
-            />
-          </div>
-        </div>
-
-        {/* Session controls — fade in below orb */}
+        {/* ====== HEADING — natural flow, shrinks on short screens ====== */}
         <div
           className={cn(
-            "mt-10 sm:mt-13 flex flex-col items-center gap-3 sm:gap-4",
-            "transition-all duration-300 delay-150",
-            showCenterOrb
-              ? "opacity-100 translate-y-0"
-              : "opacity-0 translate-y-4 pointer-events-none"
+            "shrink-0 px-4 text-center",
+            // Spacing: enough breathing room but not percentage-based
+            "pt-[max(1.5rem,8dvh)] pb-4 sm:pt-[max(3rem,12dvh)] sm:pb-8",
+            "transition-all duration-500 ease-out",
+            leaving && "opacity-0 -translate-y-8 pointer-events-none"
           )}
         >
-          <div className="flex items-center gap-3">
-            <button
-              onClick={handleEnd}
-              className="flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-all hover:bg-red-600 active:scale-95"
-              title="End session"
-            >
-              <PhoneOff className="h-5 w-5" />
-            </button>
+          <h1 className="text-2xl font-bold tracking-tight text-zinc-800 sm:text-4xl md:text-5xl">
+            Learn by talking
+          </h1>
+          <p className="mt-1.5 sm:mt-3 max-w-[260px] sm:max-w-md mx-auto text-xs sm:text-base text-zinc-500">
+            Start a voice conversation with your AI learning companion
+          </p>
+        </div>
 
-            <button
-              onClick={() => setWbOpenAndNotify(!wbOpen)}
+        {/* ====== CENTER — StartButton ↔ VoiceOrb crossfade ====== */}
+        <div
+          className={cn(
+            "flex flex-1 flex-col items-center justify-center shrink-0",
+            // Minimum height so the button area doesn't fully collapse
+            "min-h-[180px] sm:min-h-[240px]",
+            "transition-opacity duration-300",
+            wbOpen && connected && "opacity-0 pointer-events-none"
+          )}
+        >
+          <div className="grid place-items-center [&>*]:col-start-1 [&>*]:row-start-1">
+            <div
               className={cn(
-                "flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border transition-all",
-                wbOpen
-                  ? "border-violet-300 bg-violet-50 text-violet-600"
-                  : "border-white/40 bg-white/20 text-zinc-600 backdrop-blur-sm hover:bg-white/40"
+                "transition-all duration-500",
+                connected && "opacity-0 scale-90 pointer-events-none"
               )}
-              title={wbOpen ? "Hide whiteboard" : "Show whiteboard"}
             >
-              {wbOpen ? (
-                <PanelRightClose className="h-4 w-4" />
-              ) : (
-                <PanelRightOpen className="h-4 w-4" />
+              <StartButton
+                state={btnState}
+                onClick={handleStart}
+                disabled={isUploading || leaving}
+              />
+            </div>
+
+            <div
+              className={cn(
+                "transition-all duration-500",
+                !connected && "opacity-0 scale-90 pointer-events-none"
               )}
-            </button>
+            >
+              <VoiceOrb
+                aiState={session.aiState}
+                micLevel={session.micLevel}
+              />
+            </div>
           </div>
 
-          <InlineUploadButton
-            visible={session.showUploadUI}
-            message={session.uploadUIMessage}
-            disabled={isUploadBusy}
-            onFileSelected={handleSessionFile}
-            onDismiss={session.dismissUploadUI}
+          {/* Session controls — fade in below orb */}
+          <div
+            className={cn(
+              "mt-10 sm:mt-13 flex flex-col items-center gap-3 sm:gap-4",
+              "transition-all duration-300 delay-150",
+              showCenterOrb
+                ? "opacity-100 translate-y-0"
+                : "opacity-0 translate-y-4 pointer-events-none"
+            )}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                onClick={handleEnd}
+                className="flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full bg-red-500 text-white shadow-lg transition-all hover:bg-red-600 active:scale-95"
+                title="End session"
+              >
+                <PhoneOff className="h-5 w-5" />
+              </button>
+
+              <button
+                onClick={() => setWbOpenAndNotify(!wbOpen)}
+                className={cn(
+                  "flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border transition-all",
+                  wbOpen
+                    ? "border-violet-300 bg-violet-50 text-violet-600"
+                    : "border-white/40 bg-white/20 text-zinc-600 backdrop-blur-sm hover:bg-white/40"
+                )}
+                title={wbOpen ? "Hide whiteboard" : "Show whiteboard"}
+              >
+                {wbOpen ? (
+                  <PanelRightClose className="h-4 w-4" />
+                ) : (
+                  <PanelRightOpen className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+
+            <InlineUploadButton
+              visible={session.showUploadUI}
+              message={session.uploadUIMessage}
+              disabled={isUploadBusy}
+              onFileSelected={handleSessionFile}
+              onDismiss={session.dismissUploadUI}
+            />
+          </div>
+        </div>
+
+        {/* ====== STUDY MATERIALS — natural flow at bottom ====== */}
+        <div
+          className={cn(
+            "shrink-0 w-full",
+            "flex flex-col items-center gap-2 sm:gap-5",
+            "px-3 sm:px-6 pb-3 sm:pb-10 pt-4 sm:pt-0",
+            "transition-all duration-500 ease-out",
+            leaving && "translate-y-full opacity-0 pointer-events-none"
+          )}
+        >
+          {/* Divider label */}
+          <div className="flex w-full max-w-md items-center gap-4">
+            <div className="h-px flex-1 bg-zinc-700/30" />
+            <span className="text-[10px] sm:text-xs font-medium uppercase tracking-wider text-zinc-700">
+              Study Materials
+            </span>
+            <div className="h-px flex-1 bg-zinc-700/30" />
+          </div>
+
+          <DocumentSlider
+            documents={documents}
+            selectedIds={selectedDocs}
+            onToggle={toggleDoc}
+            onUploadClick={() => fileInputRef.current?.click()}
+            disabled={isUploading}
+            isUploading={isUploading}
+            uploadProgress={uploadProgress}
+            uploadFileName={uploadFileName}
           />
         </div>
-      </div>
-
-      {/* ====== STUDY MATERIALS — slides down when leaving ====== */}
-      <div
-        className={cn(
-          "absolute bottom-0 left-0 right-0 z-10",
-          "flex flex-col items-center gap-2 sm:gap-5",
-          "px-3 sm:px-6 pb-3 sm:pb-10",
-          "transition-all duration-500 ease-out",
-          leaving && "translate-y-full opacity-0 pointer-events-none"
-        )}
-      >
-        {/* Divider label */}
-        <div className="flex w-full max-w-md items-center gap-4">
-          <div className="h-px flex-1 bg-zinc-700/30" />
-          <span className="text-[10px] sm:text-xs font-medium uppercase tracking-wider text-zinc-700">
-            Study Materials
-          </span>
-          <div className="h-px flex-1 bg-zinc-700/30" />
-        </div>
-
-        <DocumentSlider
-          documents={documents}
-          selectedIds={selectedDocs}
-          onToggle={toggleDoc}
-          onUploadClick={() => fileInputRef.current?.click()}
-          disabled={isUploading}
-          isUploading={isUploading}
-          uploadProgress={uploadProgress}
-          uploadFileName={uploadFileName}
-        />
       </div>
 
       {/* ====== WHITEBOARD MODAL ====== */}
