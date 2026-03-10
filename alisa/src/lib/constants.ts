@@ -14,8 +14,7 @@ export const SCHEDULE_AHEAD_S = 0.1;
 export const FADE_SAMPLES = 24;
 export const JITTER_BUFFER_MS = 150;
 export const CONSOLIDATION_MS = 100;
-export const SILENCE_TIMEOUT_MS = 300;           // no new audio for this long → flush with fade-out
-                                                  // 300ms avoids false flushes during natural speech pauses
+export const SILENCE_TIMEOUT_MS = 300;
 export const LARGE_GAP_THRESHOLD_S = 0.2;
 export const SMALL_GAP_LEAD_S = 0.01;
 export const PLAYBACK_IDLE_TIMEOUT_MS = 5000;
@@ -51,3 +50,11 @@ export const SUPABASE_BUCKET = "documents";
 export const EMBEDDING_BATCH_SIZE = 50;
 export const PINECONE_UPSERT_BATCH_SIZE = 100;
 export const MAX_UPLOAD_SIZE_MB = 50;
+
+// Gemini tool response size limits
+// The Live API rejects payloads above ~15KB. We stay well under.
+export const MAX_TOOL_RESPONSE_CHARS = 10_000;
+export const MAX_SEARCH_CHUNK_CHARS = 1_800;
+export const MAX_WHITEBOARD_SERIALIZED_CHARS = 8_000;
+export const MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS = 1_500;
+export const MAX_SYSTEM_INSTRUCTION_CONTEXT_CHARS = 15_000;

@@ -8,12 +8,14 @@
 //   2. Query Pinecone (session namespace)
 //   3. Rerank with bge-reranker-v2-m3
 //   4. Return top chunks (with images, LaTeX, tables preserved)
+//   5. Truncate each chunk to MAX_SEARCH_CHUNK_CHARS to prevent
+//      FUNCTION_PAYLOAD_TOO_LARGE errors in Gemini Live API
 
 import { NextRequest, NextResponse } from "next/server";
 import { queryPinecone } from "@/lib/pinecone";
 import { embedText } from "@/lib/embeddings";
 import { rerankDocuments } from "@/lib/rerank";
-import { SEARCH_CHUNK_COUNT } from "@/lib/constants";
+import { SEARCH_CHUNK_COUNT, MAX_SEARCH_CHUNK_CHARS } from "@/lib/constants";
 
 interface SearchRequest {
   query: string;
@@ -92,14 +94,18 @@ export async function POST(req: NextRequest) {
       SEARCH_CHUNK_COUNT
     );
 
-    // Step 4: Format chunks for Gemini
+    // Step 4: Format chunks for Gemini (with per-chunk size limit)
     const chunks = reranked.map((r, i) => {
       const headings = getHeadingsString(r.metadata?.headings);
+      const content =
+        r.text.length > MAX_SEARCH_CHUNK_CHARS
+          ? r.text.slice(0, MAX_SEARCH_CHUNK_CHARS) + "\n...[truncated]"
+          : r.text;
 
       return {
         index: i + 1,
         heading: headings,
-        content: r.text,
+        content,
         relevanceScore: r.score,
       };
     });

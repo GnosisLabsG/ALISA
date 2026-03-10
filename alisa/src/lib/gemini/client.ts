@@ -11,6 +11,8 @@
 //   - Page visibility-aware: immediate health check when tab returns
 //   - Fast base64 decode via lookup table (avoids atob + charCodeAt loop)
 //   - Context-only updates via sendContextUpdate (prevents duplicate responses)
+//   - Tool response size safety net: truncates oversized payloads to prevent
+//     FUNCTION_PAYLOAD_TOO_LARGE errors from the Live API
 
 import type {
   GeminiLiveConfig,
@@ -25,6 +27,7 @@ import {
   GEMINI_API_VERSION,
   WS_HEALTH_INTERVAL_MS,
   WS_STALE_TIMEOUT_MS,
+  MAX_TOOL_RESPONSE_CHARS,
 } from "@/lib/constants";
 
 type EventHandler = (event: GeminiLiveEvent) => void;
@@ -273,17 +276,9 @@ export class GeminiLiveClient {
           responseModalities: ["AUDIO"],
           temperature: this.config.temperature ?? 0.7,
         },
-        // FIX: Only include sessionResumption when we have a handle.
-        // Sending an empty object `{}` can trigger INVALID_ARGUMENT
-        // on some API versions.
         ...(resumptionHandle
           ? { sessionResumption: { handle: resumptionHandle } }
           : { sessionResumption: {} }),
-
-        // FIX: contextWindowCompression REMOVED.
-        // Multiple users report that this config causes INVALID_ARGUMENT
-        // errors and premature audio cutoffs with native audio models.
-        // The Gemini server manages context internally without this.
       },
     };
 
@@ -489,14 +484,30 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
+  /**
+   * Send a tool response back to Gemini.
+   * Includes a safety net: if the serialized payload exceeds
+   * MAX_TOOL_RESPONSE_CHARS, the largest string fields are
+   * truncated to prevent FUNCTION_PAYLOAD_TOO_LARGE errors.
+   */
   sendToolResponse(
     id: string,
     name: string,
     response: Record<string, unknown>
   ) {
+    const serialized = JSON.stringify(response);
+    let safeResponse = response;
+
+    if (serialized.length > MAX_TOOL_RESPONSE_CHARS) {
+      console.warn(
+        `[GeminiLive] Tool response "${name}" too large (${serialized.length} chars), truncating`
+      );
+      safeResponse = truncateToolResponse(response, MAX_TOOL_RESPONSE_CHARS);
+    }
+
     const msg: ToolResponseMessage = {
       toolResponse: {
-        functionResponses: [{ id, name, response }],
+        functionResponses: [{ id, name, response: safeResponse }],
       },
     };
     this.send(msg);
@@ -533,6 +544,42 @@ export class GeminiLiveClient {
     }
     this.ws.send(JSON.stringify(data));
   }
+}
+
+// -----------------------------------------------
+// Tool response truncation safety net
+//
+// Walks the response object and truncates the largest string
+// fields until the total serialized size fits under the limit.
+// -----------------------------------------------
+
+function truncateToolResponse(
+  response: Record<string, unknown>,
+  maxChars: number
+): Record<string, unknown> {
+  const clone = { ...response };
+
+  // Find all string fields and sort by length (largest first)
+  const stringFields: { key: string; len: number }[] = [];
+  for (const [key, val] of Object.entries(clone)) {
+    if (typeof val === "string") {
+      stringFields.push({ key, len: val.length });
+    }
+  }
+  stringFields.sort((a, b) => b.len - a.len);
+
+  // Progressively truncate the largest field until we fit
+  for (const field of stringFields) {
+    const currentSize = JSON.stringify(clone).length;
+    if (currentSize <= maxChars) break;
+
+    const overshoot = currentSize - maxChars;
+    const val = clone[field.key] as string;
+    const newLen = Math.max(200, val.length - overshoot - 50);
+    clone[field.key] = val.slice(0, newLen) + "\n...[truncated to fit response limit]";
+  }
+
+  return clone;
 }
 
 // -----------------------------------------------

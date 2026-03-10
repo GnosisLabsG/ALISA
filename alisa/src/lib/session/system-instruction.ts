@@ -4,8 +4,12 @@
 // The original was ~4000+ words — this version keeps all critical
 // behaviors but cuts redundant examples and verbose explanations.
 // Saves roughly 40-50% of tokens, extending effective session time.
+//
+// Context chunks are now budget-capped to MAX_SYSTEM_INSTRUCTION_CONTEXT_CHARS
+// to prevent oversized system instructions with large documents.
 
 import type { PineconeChunk } from "@/lib/pinecone";
+import { MAX_SYSTEM_INSTRUCTION_CONTEXT_CHARS } from "@/lib/constants";
 
 const BASE_INSTRUCTION = `You are ALISA, a friendly and knowledgeable AI learning companion.
 
@@ -121,10 +125,21 @@ export function buildSystemInstruction(chunks: PineconeChunk[]): string {
 No documents loaded yet. If the user mentions uploading, use show_upload_ui. You can also help with general knowledge.`;
   }
 
-  const contextBlocks = chunks.map((chunk, i) => {
-    const headings = getHeadingsString(chunk.metadata.headings);
-    return `[Chunk ${i + 1} — ${headings}]\n${chunk.text}`;
-  });
+  const contextBlocks: string[] = [];
+  let totalLen = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const headings = getHeadingsString(chunks[i].metadata.headings);
+    const block = `[Chunk ${i + 1} — ${headings}]\n${chunks[i].text}`;
+
+    if (totalLen + block.length > MAX_SYSTEM_INSTRUCTION_CONTEXT_CHARS && contextBlocks.length > 0) {
+      contextBlocks.push(`...[${chunks.length - i} more chunk(s) available via search_knowledge_base]`);
+      break;
+    }
+
+    contextBlocks.push(block);
+    totalLen += block.length;
+  }
 
   return `${BASE_INSTRUCTION}
 

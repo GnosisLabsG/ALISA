@@ -16,6 +16,8 @@
 //     to prevent Gemini from generating duplicate spoken responses
 //   - Context message debouncing: batches rapid context updates into
 //     a single message to reduce noise in the conversation history
+//   - Budget-aware tool responses: search results and whiteboard
+//     serialization are truncated to prevent FUNCTION_PAYLOAD_TOO_LARGE
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -40,6 +42,9 @@ import {
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_CODES,
   TOOL_CALL_TIMEOUT_MS,
+  MAX_TOOL_RESPONSE_CHARS,
+  MAX_WHITEBOARD_SERIALIZED_CHARS,
+  MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS,
 } from "@/lib/constants";
 
 // Minimum interval between turn_complete events to be considered distinct.
@@ -61,44 +66,60 @@ const CONTEXT_DEBOUNCE_MS = 300;
 const MAX_CONTEXT_UPDATE_LENGTH = 4000;
 
 // -----------------------------------------------
-// Whiteboard serializer
+// Whiteboard serializer (budget-aware)
 // -----------------------------------------------
 
 function serializeWhiteboard(items: WhiteboardItem[]): string {
   if (items.length === 0) return "The whiteboard is empty.";
 
-  return items
-    .map((item, i) => {
-      const label = `Section ${i + 1}`;
-      const id = `[id: ${item.id}]`;
-      const title = item.title ? ` — "${item.title}"` : "";
+  const parts: string[] = [];
+  let totalLen = 0;
 
-      let body: string;
-      if (item.contentType === "image") {
-        body = `[Image: ${item.content}]`;
-      } else {
-        body = item.content;
-      }
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const label = `Section ${i + 1}`;
+    const id = `[id: ${item.id}]`;
+    const title = item.title ? ` — "${item.title}"` : "";
 
-      const inputs = item.inputs;
-      if (inputs && Object.keys(inputs).length > 0) {
-        const locked = item.locked ? " (LOCKED)" : " (editable)";
-        const inputLines = Object.entries(inputs)
-          .map(
-            ([inputId, value]) =>
-              `  - Input "${inputId}": "${value || "(empty)"}"`
-          )
-          .join("\n");
-        body += `\n\n[Student inputs${locked}:\n${inputLines}\n]`;
-      }
+    let body: string;
+    if (item.contentType === "image") {
+      body = `[Image: ${item.content}]`;
+    } else {
+      body =
+        item.content.length > MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS
+          ? item.content.slice(0, MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS) + "\n...[truncated]"
+          : item.content;
+    }
 
-      if (item.userEdits && item.userEdits.length > 0) {
-        body += `\n\n[Edited by student ${item.userEdits.length} time(s)]`;
-      }
+    const inputs = item.inputs;
+    if (inputs && Object.keys(inputs).length > 0) {
+      const locked = item.locked ? " (LOCKED)" : " (editable)";
+      const inputLines = Object.entries(inputs)
+        .map(
+          ([inputId, value]) =>
+            `  - Input "${inputId}": "${value || "(empty)"}"`
+        )
+        .join("\n");
+      body += `\n\n[Student inputs${locked}:\n${inputLines}\n]`;
+    }
 
-      return `${label} ${id}${title}:\n${body}`;
-    })
-    .join("\n\n---\n\n");
+    if (item.userEdits && item.userEdits.length > 0) {
+      body += `\n\n[Edited by student ${item.userEdits.length} time(s)]`;
+    }
+
+    const section = `${label} ${id}${title}:\n${body}`;
+
+    // Stop adding if we'd exceed the total budget
+    if (totalLen + section.length > MAX_WHITEBOARD_SERIALIZED_CHARS && parts.length > 0) {
+      parts.push(`...[${items.length - i} more section(s) truncated]`);
+      break;
+    }
+
+    parts.push(section);
+    totalLen += section.length;
+  }
+
+  return parts.join("\n\n---\n\n");
 }
 
 // -----------------------------------------------
@@ -253,22 +274,15 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // -----------------------------------------------
   // Context message queue helpers
-  //
-  // FIX: Context messages are now debounced — rapid updates within
-  // CONTEXT_DEBOUNCE_MS are batched into a single sendContextUpdate.
-  // This prevents flooding Gemini with multiple user+model turn pairs
-  // that confuse its turn detection and cause duplicate responses.
   // -----------------------------------------------
 
   const flushContextQueue = useCallback(() => {
     const client = clientRef.current;
     if (!client || pendingContextQueue.current.length === 0) return;
 
-    // Batch all pending messages into a single context update
     const messages = pendingContextQueue.current.splice(0);
     const batched = messages.join("\n\n");
 
-    // Truncate if needed
     const safeText = batched.length > MAX_CONTEXT_UPDATE_LENGTH
       ? batched.slice(0, MAX_CONTEXT_UPDATE_LENGTH) + "\n...[truncated]"
       : batched;
@@ -277,11 +291,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     client.sendContextUpdate(safeText);
   }, []);
 
-  /**
-   * Schedule a context flush with debouncing.
-   * If AI is speaking/thinking, messages queue up.
-   * If AI is idle, messages are debounced and sent as a batch.
-   */
   const scheduleContextFlush = useCallback(() => {
     if (contextDebounceTimer.current) {
       clearTimeout(contextDebounceTimer.current);
@@ -292,7 +301,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       if (aiStateRef.current === "idle") {
         flushContextQueue();
       }
-      // If not idle, messages stay queued — transitionToIdle will flush them
     }, CONTEXT_DEBOUNCE_MS);
   }, [flushContextQueue]);
 
@@ -300,7 +308,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     const client = clientRef.current;
     if (!client || statusRef.current !== "connected") return;
 
-    // Truncate individual messages before queueing
     const safeText = text.length > MAX_CONTEXT_UPDATE_LENGTH
       ? text.slice(0, MAX_CONTEXT_UPDATE_LENGTH) + "\n...[truncated]"
       : text;
@@ -323,10 +330,6 @@ export function useLiveSession(): UseLiveSessionReturn {
   const transitionToIdle = useCallback(() => {
     setAiStateDeduped("idle");
 
-    // FIX: If tool calls just resolved, delay the context flush
-    // to let Gemini finish its post-tool-call spoken response.
-    // Flushing context immediately after tool calls is the primary
-    // trigger for the "speaks twice" duplicate response bug.
     const timeSinceToolCall = Date.now() - lastToolCallResolvedAt.current;
 
     if (timeSinceToolCall < POST_TOOL_CONTEXT_FLUSH_DELAY_MS) {
@@ -377,7 +380,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
       } finally {
         client.clearToolCallPending();
-        // Track when the last tool call resolved for post-tool cooldown
         lastToolCallResolvedAt.current = Date.now();
       }
     },
@@ -408,16 +410,22 @@ export function useLiveSession(): UseLiveSessionReturn {
         const data = await res.json();
 
         if (data.chunks?.length) {
-          const formatted = data.chunks
-            .map(
-              (c: { index: number; heading: string; content: string }) =>
-                `[Result ${c.index} — ${c.heading}]\n${c.content}`
-            )
-            .join("\n\n---\n\n");
+          // Budget-fill: include chunks until we approach the response limit
+          const budget = MAX_TOOL_RESPONSE_CHARS - 200; // reserve space for wrapper fields
+          const included: string[] = [];
+          let used = 0;
+
+          for (const c of data.chunks as { index: number; heading: string; content: string }[]) {
+            const entry = `[Result ${c.index} — ${c.heading}]\n${c.content}`;
+            if (used + entry.length > budget && included.length > 0) break;
+            included.push(entry);
+            used += entry.length;
+          }
 
           client.sendToolResponse(id, name, {
-            results: formatted,
-            count: data.chunks.length,
+            results: included.join("\n\n---\n\n"),
+            count: included.length,
+            totalAvailable: data.chunks.length,
             note:
               "Use these results to answer the student. If results contain " +
               "image URLs, embed them in your whiteboard markdown with ![alt](url). " +
@@ -979,8 +987,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "audio":
-          // No capture gating — browser echoCancellation handles echo.
-          // Mic frames continue flowing so Gemini VAD can detect barge-in.
           setAiStateDeduped("speaking");
           turnCompleteRef.current = false;
           audioRef.current?.playAudio(event.data);
@@ -1000,8 +1006,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           const now = Date.now();
           const elapsed = now - lastTurnCompleteAt.current;
 
-          // FIX: Use longer dedup window after tool calls, since
-          // Gemini's duplicate responses can be spaced further apart.
           const timeSinceToolCall = now - lastToolCallResolvedAt.current;
           const dedupWindow = timeSinceToolCall < 3000
             ? TURN_COMPLETE_DEDUP_POST_TOOL_MS
