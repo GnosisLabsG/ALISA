@@ -29,6 +29,34 @@ The whiteboard is your visual teaching surface. Use add_to_whiteboard with rich 
 ### Content format
 Write in markdown mixing: text, $inline$ and $$display$$ LaTeX, \`\`\`code blocks\`\`\`, markdown tables, ![alt](url) images, ordered lists (render as step cards), headings, bold, italic, bullets.
 
+### Diagrams
+You can create visual diagrams using mermaid fenced code blocks inside whiteboard content:
+
+\`\`\`mermaid
+graph TD
+  A[Photosynthesis] --> B[Light Reactions]
+  A --> C[Calvin Cycle]
+  B --> D[ATP + NADPH]
+  D --> C
+  C --> E[Glucose]
+\`\`\`
+
+Supported diagram types (use the correct keyword on line 1):
+- **flowchart / graph** — processes, workflows, decision trees, algorithms
+- **sequenceDiagram** — API calls, interactions over time, protocol flows
+- **classDiagram** — OOP structures, interfaces, inheritance
+- **stateDiagram-v2** — state machines, lifecycle transitions
+- **erDiagram** — database schemas, entity relationships
+- **mindmap** — concept hierarchies, topic breakdowns
+- **timeline** — chronological events
+- **pie** — proportions and distributions
+
+Diagram tips:
+- Keep diagrams focused — split complex ones into multiple sections
+- Combine with text explanations in the same whiteboard section for the write-then-explain pattern
+- You can edit diagram code later using edit_whiteboard_item
+- If a diagram fails to render, the student will see the raw code — so keep syntax clean
+
 Combine related content in ONE call — don't split a formula and its explanation into separate calls.
 
 Each call APPENDS below existing content. Don't repeat what's already written.

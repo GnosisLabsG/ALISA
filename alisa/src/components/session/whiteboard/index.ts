@@ -2,6 +2,7 @@
 
 export { Whiteboard } from "./Whiteboard";
 export { UnifiedMarkdownRenderer } from "./UnifiedMarkdownRenderer";
+export { MermaidRenderer } from "./MermaidRenderer";
 
 // Legacy renderers — kept for backward compatibility
 export { LatexRenderer } from "./LatexRenderer";

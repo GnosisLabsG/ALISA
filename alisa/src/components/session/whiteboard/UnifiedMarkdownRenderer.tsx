@@ -19,6 +19,7 @@ import rehypeRaw from "rehype-raw";
 import "katex/dist/katex.min.css";
 import { Check, Copy, ZoomIn, ZoomOut, ImageOff, Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { MermaidRenderer } from "./MermaidRenderer";
 
 // -----------------------------------------------
 // Content segmenting: split at {{input:...}} boundaries
@@ -333,7 +334,8 @@ function hasBlockChildren(children: React.ReactNode): boolean {
       if (
         child.type === WhiteboardImage ||
         child.type === CodeBlock ||
-        child.type === StepList
+        child.type === StepList ||
+        child.type === MermaidRenderer
       ) {
         return true;
       }
@@ -392,6 +394,12 @@ const markdownComponents = {
     const match = /language-(\w+)/.exec(className || "");
     if (match) {
       const code = String(children).replace(/\n$/, "");
+
+      // Mermaid diagrams → render as live SVG instead of a code block
+      if (match[1] === "mermaid") {
+        return <MermaidRenderer code={code} />;
+      }
+
       return <CodeBlock language={match[1]} code={code} />;
     }
     return (
