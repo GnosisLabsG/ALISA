@@ -5,10 +5,10 @@
 // transition from landing → session is seamless.
 //
 // States:
-// - Idle: subtle breathing fog animation
+// - Idle: subtle breathing fog animation + mic feedback ring
 // - Speaking: pulses with intensified fog + sound bars
 // - Thinking: rotating ring + bouncing dots
-// - micLevel drives a subtle ring when user talks
+// - micLevel drives a cyan glow ring when user talks (idle state)
 //
 // Responsive: smaller on mobile, full size on sm+.
 
@@ -23,9 +23,18 @@ interface VoiceOrbProps {
   compact?: boolean; // shrink when whiteboard is open
 }
 
+// Threshold below which we consider mic silent (avoids noise flicker)
+const MIC_ACTIVE_THRESHOLD = 0.12;
+
 export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
-  const micRingScale = 1 + micLevel * 0.3;
-  const micRingOpacity = Math.min(micLevel * 2, 0.6);
+  const isListening = aiState === "idle";
+  const micActive = isListening && micLevel > MIC_ACTIVE_THRESHOLD;
+
+  // Mic ring — only visible when idle/listening
+  const micRingOpacity = isListening ? Math.min(micLevel * 2.5, 0.85) : 0;
+  const micRingScale = isListening ? 1 + micLevel * 0.25 : 1;
+  // Spread grows with volume for a "breathing" glow effect
+  const micGlowSpread = Math.round(micLevel * 20);
 
   return (
     <div
@@ -33,19 +42,36 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
         "relative flex items-center justify-center transition-all duration-500",
         compact
           ? "h-28 w-28"
-          : "h-36 w-36 sm:h-52 sm:w-52" // smaller on mobile, full on desktop
+          : "h-36 w-36 sm:h-52 sm:w-52"
       )}
     >
-      {/* Mic level ring */}
-      <div
-        className="absolute inset-0 rounded-full transition-transform duration-100"
-        style={{
-          background:
-            "radial-gradient(circle, rgba(196,181,253,0.3), transparent 70%)",
-          transform: `scale(${micRingScale})`,
-          opacity: micRingOpacity,
-        }}
-      />
+      {/* ---- Mic feedback ring (idle only) ---- */}
+      {isListening && (
+        <div
+          className="absolute inset-0 rounded-full transition-all duration-150 ease-out pointer-events-none"
+          style={{
+            boxShadow: micActive
+              ? `0 0 ${micGlowSpread}px ${Math.round(micGlowSpread * 0.6)}px rgba(167, 139, 250, ${micRingOpacity * 0.45}),
+                 inset 0 0 ${Math.round(micGlowSpread * 0.5)}px rgba(167, 139, 250, ${micRingOpacity * 0.15})`
+              : "none",
+            transform: `scale(${micRingScale})`,
+            opacity: micRingOpacity,
+          }}
+        />
+      )}
+
+      {/* ---- Mic active border ring ---- */}
+      {isListening && (
+        <div
+          className="absolute rounded-full transition-all duration-150 ease-out pointer-events-none"
+          style={{
+            inset: compact ? "-3px" : "-4px",
+            border: micActive
+              ? `2px solid rgba(167, 139, 250, ${Math.min(micLevel * 2, 0.7)})`
+              : "2px solid transparent",
+          }}
+        />
+      )}
 
       {/* Outer glow — AI speaking pulse */}
       {aiState === "speaking" && (
@@ -78,7 +104,7 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
           "border border-white/50 transition-all duration-300",
           compact
             ? "h-24 w-24"
-            : "h-32 w-32 sm:h-44 sm:w-44", // responsive inner orb
+            : "h-32 w-32 sm:h-44 sm:w-44",
           aiState === "speaking" && "scale-105",
         )}
         style={{ boxShadow: "rgba(0, 0, 0, 0.1) 0px 10px 50px" }}
@@ -146,13 +172,29 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
             </div>
           )}
 
-          {/* Subtle bars when idle */}
-          {aiState === "idle" && (
-            <div className="flex items-end gap-0.5 opacity-40">
-              {[8, 14, 10, 16, 8].map((h, i) => (
+          {/* Mic waveform bars when user is talking (idle state) */}
+          {aiState === "idle" && micActive && (
+            <div className="flex items-end gap-1">
+              {[0, 1, 2, 3].map((i) => (
                 <div
                   key={i}
-                  className="w-0.5 rounded-full bg-zinc-600/60"
+                  className="w-1 rounded-full bg-violet-400/80"
+                  style={{
+                    height: `${10 + micLevel * 22}px`,
+                    animation: `micBar 0.4s ease-in-out ${i * 0.1}s infinite alternate`,
+                  }}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Subtle bars when idle and NOT talking */}
+          {aiState === "idle" && !micActive && (
+            <div className="flex items-end gap-1 opacity-40">
+              {[12, 22, 16, 24, 12].map((h, i) => (
+                <div
+                  key={i}
+                  className="w-1 rounded-full bg-zinc-600/60"
                   style={{ height: `${h}px` }}
                 />
               ))}
@@ -161,19 +203,21 @@ export function VoiceOrb({ aiState, micLevel, compact }: VoiceOrbProps) {
         </div>
       </div>
 
-      {/* Status label — hidden in compact mode (DraggableOrb renders its own) */}
+      {/* Status label — hidden in compact mode */}
       {!compact && (
         <span
           className={cn(
-            "absolute -bottom-7 left-1/2 -translate-x-1/2 text-xs font-medium transition-opacity",
-            aiState === "idle" && "text-zinc-800",
+            "absolute -bottom-7 left-1/2 -translate-x-1/2 text-xs font-medium transition-all duration-200",
+            aiState === "idle" && !micActive && "text-zinc-800",
+            aiState === "idle" && micActive && "text-violet-500",
             aiState === "speaking" && "text-zinc-800",
             aiState === "thinking" && "text-zinc-800"
           )}
         >
-          {aiState === "idle" && "Listening..."}
           {aiState === "speaking" && "Speaking"}
           {aiState === "thinking" && "Thinking..."}
+          {aiState === "idle" && micActive && "Hearing you..."}
+          {aiState === "idle" && !micActive && "Listening..."}
         </span>
       )}
     </div>

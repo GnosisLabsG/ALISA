@@ -206,3 +206,13 @@
   }
 }
 
+/* Add this after the existing @keyframes in globals.css */
+
+@keyframes micBar {
+  0% {
+    transform: scaleY(0.5);
+  }
+  100% {
+    transform: scaleY(1.4);
+  }
+}
