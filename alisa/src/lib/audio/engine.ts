@@ -13,13 +13,18 @@
 //
 // Reliability:
 //   - latencyHint: "interactive" for low-latency bidirectional audio
-//   - Page Visibility API: mic muted when tab hidden, resumed on return
 //   - iOS AudioContext unlock via user gesture listeners
 //   - ScriptProcessorNode fallback if AudioWorklet fails
 //   - Worklet health check: auto-fallback to ScriptProcessor if worklet
 //     doesn't produce data within WORKLET_HEALTH_TIMEOUT_MS
-//   - Capture gating: mic frames silently dropped during AI playback
-//     to prevent echo from triggering false barge-ins
+//
+// Background tab behavior (v2.3):
+//   - Mic tracks stay ENABLED when tab is hidden — audio continues
+//     streaming to Gemini so the user can keep talking while in
+//     another tab. The AudioWorklet runs on a separate audio thread
+//     that isn't affected by Chrome's background timer throttling.
+//   - On page visible: defensive AudioContext.resume() for Safari
+//   - WebSocket + audio playback exempt tab from aggressive throttling
 //
 // Cross-browser fixes:
 //   - AudioWorkletNode output connected to destination via silent GainNode
@@ -97,7 +102,7 @@ export class AudioEngine {
   private _onPlaybackIdle: (() => void) | null = null;
   private _playbackIdleFired = true;
 
-  // --- Capture gating ---
+  // --- Capture gating (kept for tool-call audio gating in GeminiLiveClient) ---
   private _captureGated = false;
   private _gatedFrameCount = 0;
 
@@ -112,7 +117,6 @@ export class AudioEngine {
 
   // --- Visibility handling ---
   private _visibilityHandler: (() => void) | null = null;
-  private _micWasActiveBeforeHide = false;
 
   // iOS unlock
   private _unlockBound: (() => void) | null = null;
@@ -277,47 +281,51 @@ export class AudioEngine {
 
   // =================================================================
   // Page Visibility Handling
+  //
+  // FIX: Mic tracks are NO LONGER disabled when the tab is hidden.
+  // Previously, onPageHidden() set track.enabled = false on all mic
+  // tracks, which meant Gemini received zero audio when the user
+  // switched tabs — making it impossible to talk to the AI.
+  //
+  // The AudioWorklet runs on a separate audio thread unaffected by
+  // Chrome's background timer throttling. The WebSocket connection
+  // and audio playback also exempt the tab from aggressive throttling.
+  // So mic capture continues normally in the background.
+  //
+  // We only use the visibility handler now to defensively resume
+  // the AudioContext on return (Safari can suspend it).
   // =================================================================
 
   private installVisibilityHandler() {
     if (typeof document === "undefined") return;
 
     this._visibilityHandler = () => {
-      if (document.visibilityState === "hidden") {
-        this.onPageHidden();
-      } else {
+      if (document.visibilityState === "visible") {
         this.onPageVisible();
       }
+      // FIX: No action on "hidden" — mic stays active in background
     };
 
     document.addEventListener("visibilitychange", this._visibilityHandler);
   }
 
-  private onPageHidden() {
-    audioLog("Page hidden — muting mic tracks");
-
-    this._micWasActiveBeforeHide = this._isMicActive;
-    if (this.micStream) {
-      this.micStream.getAudioTracks().forEach((t) => {
-        t.enabled = false;
-      });
-    }
-  }
-
   private onPageVisible() {
-    audioLog("Page visible — resuming");
+    audioLog("Page visible — ensuring AudioContext is running");
 
+    // Safari sometimes suspends AudioContext when tab is backgrounded
     if (this.audioContext?.state === "suspended") {
       this.audioContext.resume().then(() => {
         audioLog(`Context resumed on visibility, state: ${this.audioContext?.state}`);
       }).catch(() => {});
     }
 
-    if (this._micWasActiveBeforeHide && this.micStream) {
-      this.micStream.getAudioTracks().forEach((t) => {
-        t.enabled = true;
-      });
-      audioLog("Mic tracks re-enabled");
+    // Verify mic stream is still healthy (tracks can end unexpectedly)
+    if (this._isMicActive && this.micStream) {
+      const track = this.micStream.getAudioTracks()[0];
+      if (track && track.readyState === "ended") {
+        console.warn("[AudioEngine] Mic track ended while in background — stream may need restart");
+        // Don't auto-restart here; let useLiveSession handle reconnection
+      }
     }
   }
 
@@ -402,14 +410,6 @@ export class AudioEngine {
     }
 
     this._isMicActive = true;
-
-    // If page already hidden when mic starts (reconnect edge case)
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-      this.micStream.getAudioTracks().forEach((t) => {
-        t.enabled = false;
-      });
-      this._micWasActiveBeforeHide = true;
-    }
   }
 
   private startWorkletCapture() {
@@ -431,7 +431,7 @@ export class AudioEngine {
           console.log("[AudioEngine] Worklet health check passed — receiving audio data");
         }
 
-        // Gate check: silently drop frames during AI playback
+        // Gate check: silently drop frames if gated (e.g. during tool calls)
         if (this._captureGated) {
           this._gatedFrameCount++;
           return;
@@ -518,7 +518,7 @@ export class AudioEngine {
       const input = e.inputBuffer.getChannelData(0);
       if (!this.onAudioChunk) return;
 
-      // Gate check: silently drop frames during AI playback
+      // Gate check: silently drop frames if gated
       if (this._captureGated) {
         this._gatedFrameCount++;
         return;
@@ -560,7 +560,6 @@ export class AudioEngine {
     this.micStream = null;
     this.onAudioChunk = null;
     this._isMicActive = false;
-    this._micWasActiveBeforeHide = false;
     this._captureGated = false;
     this._gatedFrameCount = 0;
     this._spBuffer = [];

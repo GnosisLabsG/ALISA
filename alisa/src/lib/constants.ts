@@ -34,10 +34,14 @@ export const WS_STALE_TIMEOUT_MS = 30_000;
 export const PRELOAD_CHUNK_COUNT = 10;
 export const SEARCH_CHUNK_COUNT = 5;
 
-// Auto-reconnect on 1008/1011 + normal closure
+// Auto-reconnect on known retryable close codes:
+//   1000 = normal closure (GoAway graceful)
+//   1007 = invalid payload (transient INVALID_ARGUMENT from Gemini)
+//   1008 = policy violation (tool call race condition)
+//   1011 = unexpected condition
 export const MAX_RECONNECT_ATTEMPTS = 3;
 export const RECONNECT_BASE_DELAY_MS = 1000;
-export const RECONNECT_CODES = [1000, 1008, 1011];
+export const RECONNECT_CODES = [1000, 1007, 1008, 1011];
 
 // Tool call safety
 export const TOOL_CALL_TIMEOUT_MS = 15_000;

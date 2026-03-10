@@ -11,9 +11,11 @@
 //   - WebSocket health monitoring via client.isHealthy
 //   - Context message queue: system notifications are queued during AI
 //     speech and flushed as context-only updates (prevents duplicate responses)
-//   - Capture gating: mic frames dropped during AI playback to prevent
-//     echo from triggering false barge-ins
 //   - Turn-complete dedup: ignores rapid duplicate turn_complete events
+//   - Post-tool-call cooldown: delays context flush after tool calls
+//     to prevent Gemini from generating duplicate spoken responses
+//   - Context message debouncing: batches rapid context updates into
+//     a single message to reduce noise in the conversation history
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -41,9 +43,22 @@ import {
 } from "@/lib/constants";
 
 // Minimum interval between turn_complete events to be considered distinct.
-// If two arrive within this window with no new user input in between,
-// the second is treated as a duplicate and ignored.
 const TURN_COMPLETE_DEDUP_MS = 600;
+
+// Extended dedup window after tool calls — Gemini's duplicate responses
+// after tool calls can be spaced further apart than normal turn_completes.
+const TURN_COMPLETE_DEDUP_POST_TOOL_MS = 1200;
+
+// Delay before flushing context queue after all tool calls resolve.
+// Lets Gemini finish its post-tool-call response before receiving new context,
+// which is the primary trigger for "speaks twice" behavior.
+const POST_TOOL_CONTEXT_FLUSH_DELAY_MS = 800;
+
+// Debounce window for batching rapid context messages into one update.
+const CONTEXT_DEBOUNCE_MS = 300;
+
+// Maximum characters for whiteboard serialization in context updates.
+const MAX_CONTEXT_UPDATE_LENGTH = 4000;
 
 // -----------------------------------------------
 // Whiteboard serializer
@@ -138,16 +153,17 @@ export function useLiveSession(): UseLiveSessionReturn {
   const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const whiteboardOpenRef = useRef(false);
 
-  // Queue for context-only messages (whiteboard state, uploads, edits).
-  // These are flushed when aiState returns to "idle" to avoid
-  // triggering duplicate spoken responses from Gemini.
+  // Context message queue + debounce
   const pendingContextQueue = useRef<string[]>([]);
+  const contextDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Turn-complete deduplication: timestamp of last processed turn_complete.
-  // If another arrives within TURN_COMPLETE_DEDUP_MS without new user
-  // input in between, it's ignored as a duplicate.
+  // Turn-complete deduplication
   const lastTurnCompleteAt = useRef(0);
   const hadUserInputSinceLastTurn = useRef(false);
+
+  // Post-tool-call tracking for duplicate response mitigation
+  const lastToolCallResolvedAt = useRef(0);
+  const postToolFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Ref-backed aiState: avoids redundant React re-renders.
   const aiStateRef = useRef<LiveSessionState["aiState"]>("idle");
@@ -174,7 +190,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   // Deferred idle
   const turnCompleteRef = useRef(false);
 
-  // Throttled mic level: avoids 60fps React re-renders from VolumeMonitor.
+  // Throttled mic level
   const lastMicLevelRef = useRef(0);
   const setMicLevelThrottled = useCallback((raw: number) => {
     const quantized = Math.round(raw * 20) / 20;
@@ -206,6 +222,10 @@ export function useLiveSession(): UseLiveSessionReturn {
       volumeRef.current?.stop();
       if (uploadDismissTimerRef.current)
         clearTimeout(uploadDismissTimerRef.current);
+      if (contextDebounceTimer.current)
+        clearTimeout(contextDebounceTimer.current);
+      if (postToolFlushTimer.current)
+        clearTimeout(postToolFlushTimer.current);
       if (visibilityHandlerRef.current) {
         document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
         visibilityHandlerRef.current = null;
@@ -232,67 +252,98 @@ export function useLiveSession(): UseLiveSessionReturn {
   });
 
   // -----------------------------------------------
-  // Capture gating helpers
-  // -----------------------------------------------
-
-  /**
-   * Gate mic capture — frames are silently dropped at the AudioEngine level.
-   * The mic stream stays alive so VolumeMonitor still works.
-   */
-  const gateMicCapture = useCallback(() => {
-    audioRef.current?.setCaptureGated(true);
-  }, []);
-
-  /**
-   * Ungate mic capture — frames resume flowing to Gemini.
-   */
-  const ungateMicCapture = useCallback(() => {
-    audioRef.current?.setCaptureGated(false);
-  }, []);
-
-  // -----------------------------------------------
   // Context message queue helpers
+  //
+  // FIX: Context messages are now debounced — rapid updates within
+  // CONTEXT_DEBOUNCE_MS are batched into a single sendContextUpdate.
+  // This prevents flooding Gemini with multiple user+model turn pairs
+  // that confuse its turn detection and cause duplicate responses.
   // -----------------------------------------------
 
   const flushContextQueue = useCallback(() => {
     const client = clientRef.current;
     if (!client || pendingContextQueue.current.length === 0) return;
 
+    // Batch all pending messages into a single context update
     const messages = pendingContextQueue.current.splice(0);
-    console.log(`[useLiveSession] Flushing ${messages.length} queued context message(s)`);
+    const batched = messages.join("\n\n");
 
-    for (const text of messages) {
-      client.sendContextUpdate(text);
-    }
+    // Truncate if needed
+    const safeText = batched.length > MAX_CONTEXT_UPDATE_LENGTH
+      ? batched.slice(0, MAX_CONTEXT_UPDATE_LENGTH) + "\n...[truncated]"
+      : batched;
+
+    console.log(`[useLiveSession] Flushing ${messages.length} context message(s) as single batch`);
+    client.sendContextUpdate(safeText);
   }, []);
+
+  /**
+   * Schedule a context flush with debouncing.
+   * If AI is speaking/thinking, messages queue up.
+   * If AI is idle, messages are debounced and sent as a batch.
+   */
+  const scheduleContextFlush = useCallback(() => {
+    if (contextDebounceTimer.current) {
+      clearTimeout(contextDebounceTimer.current);
+    }
+
+    contextDebounceTimer.current = setTimeout(() => {
+      contextDebounceTimer.current = null;
+      if (aiStateRef.current === "idle") {
+        flushContextQueue();
+      }
+      // If not idle, messages stay queued — transitionToIdle will flush them
+    }, CONTEXT_DEBOUNCE_MS);
+  }, [flushContextQueue]);
 
   const queueContextMessage = useCallback((text: string) => {
     const client = clientRef.current;
     if (!client || statusRef.current !== "connected") return;
 
+    // Truncate individual messages before queueing
+    const safeText = text.length > MAX_CONTEXT_UPDATE_LENGTH
+      ? text.slice(0, MAX_CONTEXT_UPDATE_LENGTH) + "\n...[truncated]"
+      : text;
+
+    pendingContextQueue.current.push(safeText);
+
     if (aiStateRef.current === "idle") {
-      client.sendContextUpdate(text);
+      scheduleContextFlush();
     } else {
-      pendingContextQueue.current.push(text);
       console.log(
-        `[useLiveSession] Queued context message (${pendingContextQueue.current.length} pending): "${text.slice(0, 60)}..."`
+        `[useLiveSession] Queued context message (${pendingContextQueue.current.length} pending): "${safeText.slice(0, 60)}..."`
       );
     }
-  }, []);
+  }, [scheduleContextFlush]);
 
   // -----------------------------------------------
   // Transition to idle (shared logic)
   // -----------------------------------------------
 
-  /**
-   * Central place for all "AI is now idle" transitions.
-   * Ungates mic, flushes context queue, updates state.
-   */
   const transitionToIdle = useCallback(() => {
     setAiStateDeduped("idle");
-    ungateMicCapture();
-    flushContextQueue();
-  }, [setAiStateDeduped, ungateMicCapture, flushContextQueue]);
+
+    // FIX: If tool calls just resolved, delay the context flush
+    // to let Gemini finish its post-tool-call spoken response.
+    // Flushing context immediately after tool calls is the primary
+    // trigger for the "speaks twice" duplicate response bug.
+    const timeSinceToolCall = Date.now() - lastToolCallResolvedAt.current;
+
+    if (timeSinceToolCall < POST_TOOL_CONTEXT_FLUSH_DELAY_MS) {
+      const remainingDelay = POST_TOOL_CONTEXT_FLUSH_DELAY_MS - timeSinceToolCall;
+      console.log(
+        `[useLiveSession] Post-tool cooldown — delaying context flush by ${remainingDelay}ms`
+      );
+
+      if (postToolFlushTimer.current) clearTimeout(postToolFlushTimer.current);
+      postToolFlushTimer.current = setTimeout(() => {
+        postToolFlushTimer.current = null;
+        flushContextQueue();
+      }, remainingDelay);
+    } else {
+      flushContextQueue();
+    }
+  }, [setAiStateDeduped, flushContextQueue]);
 
   // -----------------------------------------------
   // Tool call handler
@@ -326,6 +377,8 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
       } finally {
         client.clearToolCallPending();
+        // Track when the last tool call resolved for post-tool cooldown
+        lastToolCallResolvedAt.current = Date.now();
       }
     },
     [setAiStateDeduped]
@@ -926,10 +979,10 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "audio":
+          // No capture gating — browser echoCancellation handles echo.
+          // Mic frames continue flowing so Gemini VAD can detect barge-in.
           setAiStateDeduped("speaking");
           turnCompleteRef.current = false;
-          // Gate mic capture while AI is speaking to prevent echo
-          gateMicCapture();
           audioRef.current?.playAudio(event.data);
           break;
 
@@ -944,16 +997,22 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "turn_complete": {
-          // --- Turn-complete deduplication ---
           const now = Date.now();
           const elapsed = now - lastTurnCompleteAt.current;
 
+          // FIX: Use longer dedup window after tool calls, since
+          // Gemini's duplicate responses can be spaced further apart.
+          const timeSinceToolCall = now - lastToolCallResolvedAt.current;
+          const dedupWindow = timeSinceToolCall < 3000
+            ? TURN_COMPLETE_DEDUP_POST_TOOL_MS
+            : TURN_COMPLETE_DEDUP_MS;
+
           if (
-            elapsed < TURN_COMPLETE_DEDUP_MS &&
+            elapsed < dedupWindow &&
             !hadUserInputSinceLastTurn.current
           ) {
             console.log(
-              `[useLiveSession] Ignoring duplicate turn_complete (${elapsed}ms since last, no user input)`
+              `[useLiveSession] Ignoring duplicate turn_complete (${elapsed}ms since last, dedup window: ${dedupWindow}ms, no user input)`
             );
             break;
           }
@@ -961,7 +1020,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           lastTurnCompleteAt.current = now;
           hadUserInputSinceLastTurn.current = false;
 
-          // --- Normal turn_complete handling ---
           if (audioRef.current?.hasPendingAudio) {
             turnCompleteRef.current = true;
           } else {
@@ -999,7 +1057,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
       }
     },
-    [handleToolCall, attemptReconnect, handleGoAwayReconnect, setAiStateDeduped, transitionToIdle, gateMicCapture]
+    [handleToolCall, attemptReconnect, handleGoAwayReconnect, setAiStateDeduped, transitionToIdle]
   );
 
   const handleEventRef = useRef(handleEvent);
@@ -1055,6 +1113,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       pendingContextQueue.current = [];
       lastTurnCompleteAt.current = 0;
       hadUserInputSinceLastTurn.current = false;
+      lastToolCallResolvedAt.current = 0;
 
       const audio = new AudioEngine();
       await audio.init();
@@ -1091,7 +1150,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       await waitForTurnComplete(client, 15000);
 
       await audio.startMic((base64) => {
-        // Mark that user sent audio input (for turn_complete dedup)
         hadUserInputSinceLastTurn.current = true;
         client.sendAudio(base64);
       });
@@ -1172,6 +1230,15 @@ export function useLiveSession(): UseLiveSessionReturn {
     pendingContextQueue.current = [];
     lastTurnCompleteAt.current = 0;
     hadUserInputSinceLastTurn.current = false;
+    lastToolCallResolvedAt.current = 0;
+    if (contextDebounceTimer.current) {
+      clearTimeout(contextDebounceTimer.current);
+      contextDebounceTimer.current = null;
+    }
+    if (postToolFlushTimer.current) {
+      clearTimeout(postToolFlushTimer.current);
+      postToolFlushTimer.current = null;
+    }
     volumeRef.current?.stop();
     audioRef.current?.destroy();
     clientRef.current?.disconnect();

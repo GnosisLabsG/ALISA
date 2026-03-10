@@ -48,12 +48,10 @@ export interface SetupMessage {
     systemInstruction?: { parts: { text: string }[] };
     tools?: Tool[];
     sessionResumption?: { handle?: string } | Record<string, never>;
-    contextWindowCompression?: {
-      triggerTokens: number;
-      slidingWindow: {
-        targetTokens: number;
-      };
-    };
+    // NOTE: contextWindowCompression intentionally removed.
+    // It causes INVALID_ARGUMENT errors and premature audio cutoffs
+    // with native audio models (gemini-2.5-flash-native-audio-preview).
+    // See: https://github.com/google-gemini/live-api-web-console/issues/117
   };
 }
 

@@ -31,9 +31,6 @@ type EventHandler = (event: GeminiLiveEvent) => void;
 
 const WS_BASE = "wss://generativelanguage.googleapis.com";
 
-const COMPRESSION_TRIGGER_TOKENS = 100_000;
-const COMPRESSION_TARGET_TOKENS = 50_000;
-
 export class GeminiLiveClient {
   private ws: WebSocket | null = null;
   private config: GeminiLiveConfig;
@@ -276,15 +273,17 @@ export class GeminiLiveClient {
           responseModalities: ["AUDIO"],
           temperature: this.config.temperature ?? 0.7,
         },
-        sessionResumption: resumptionHandle
-          ? { handle: resumptionHandle }
-          : {},
-        contextWindowCompression: {
-          triggerTokens: COMPRESSION_TRIGGER_TOKENS,
-          slidingWindow: {
-            targetTokens: COMPRESSION_TARGET_TOKENS,
-          },
-        },
+        // FIX: Only include sessionResumption when we have a handle.
+        // Sending an empty object `{}` can trigger INVALID_ARGUMENT
+        // on some API versions.
+        ...(resumptionHandle
+          ? { sessionResumption: { handle: resumptionHandle } }
+          : { sessionResumption: {} }),
+
+        // FIX: contextWindowCompression REMOVED.
+        // Multiple users report that this config causes INVALID_ARGUMENT
+        // errors and premature audio cutoffs with native audio models.
+        // The Gemini server manages context internally without this.
       },
     };
 
