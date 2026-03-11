@@ -19,6 +19,12 @@
 //   - Budget-aware tool responses: search results and whiteboard
 //     serialization are truncated to prevent FUNCTION_PAYLOAD_TOO_LARGE
 //   - Structured session logging via SessionLogger
+//   - Mic-first teardown: mic is stopped BEFORE old client disconnect
+//     during reconnection to prevent audio frame leaks (send:failed flood)
+//   - Silent resumption: no context update sent after session resumption
+//     with a handle — prevents 1007 INVALID_ARGUMENT crashes
+//   - Robust reconnect state: isReconnectingRef always resets on failure
+//     and re-triggers the next retry attempt
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -803,6 +809,54 @@ export function useLiveSession(): UseLiveSessionReturn {
   }
 
   // -----------------------------------------------
+  // Shared mic teardown + reattach helper
+  //
+  // Used by both attemptReconnect and handleGoAwayReconnect
+  // to cleanly stop the mic before disconnecting the old client,
+  // and restart it pointing at the new client after connecting.
+  //
+  // FIX for Bug 1: Without this, the AudioWorklet keeps firing
+  // frames into the dead client's sendAudio() during reconnect,
+  // causing a flood of send:failed events and potential data
+  // leaking into the new socket before setup completes.
+  // -----------------------------------------------
+
+  const teardownMicAndAudio = useCallback(() => {
+    loggerRef.current?.log("audio:teardown-for-reconnect");
+
+    // Stop mic FIRST — prevents audio frames from leaking
+    if (audioRef.current) {
+      audioRef.current.stopMic();
+      audioRef.current.flush();
+    }
+
+    // Stop volume monitor (depends on mic source)
+    volumeRef.current?.stop();
+    volumeRef.current = null;
+
+    // Reset deferred idle flag
+    turnCompleteRef.current = false;
+  }, []);
+
+  const reattachMic = useCallback(async (newClient: GeminiLiveClient) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    await audio.startMic((base64) => {
+      hadUserInputSinceLastTurn.current = true;
+      newClient.sendAudio(base64);
+    });
+
+    loggerRef.current?.log("audio:mic-reattached");
+
+    if (audio.context && audio.micSourceNode) {
+      const vol = new VolumeMonitor();
+      vol.start(audio.context, audio.micSourceNode, setMicLevelThrottled);
+      volumeRef.current = vol;
+    }
+  }, [setMicLevelThrottled]);
+
+  // -----------------------------------------------
   // GoAway reconnect
   // -----------------------------------------------
 
@@ -825,6 +879,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     });
 
     try {
+      // FIX Bug 1: Stop mic BEFORE disconnecting old client
+      teardownMicAndAudio();
       client.disconnect();
 
       const newClient = new GeminiLiveClient({
@@ -842,28 +898,15 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       await newClient.connect(handle || undefined);
 
-      if (audioRef.current) {
-        audioRef.current.stopMic();
-        audioRef.current.flush();
-        turnCompleteRef.current = false;
+      // FIX Bug 2: Silent resumption — don't send anything after
+      // reconnecting with a handle. The session state is preserved
+      // server-side. Sending a context update here was causing 1007.
 
-        await audioRef.current.waitForIdle(5000);
+      // Wait briefly for any server-initiated content
+      await audioRef.current?.waitForIdle(5000);
 
-        await audioRef.current.startMic((base64) => {
-          newClient.sendAudio(base64);
-        });
-
-        if (audioRef.current.context && audioRef.current.micSourceNode) {
-          volumeRef.current?.stop();
-          const vol = new VolumeMonitor();
-          vol.start(
-            audioRef.current.context,
-            audioRef.current.micSourceNode,
-            setMicLevelThrottled
-          );
-          volumeRef.current = vol;
-        }
-      }
+      // Reattach mic to new client
+      await reattachMic(newClient);
 
       loggerRef.current?.log("reconnect:go-away-success");
     } catch (err) {
@@ -874,7 +917,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     } finally {
       goAwayReconnectRef.current = false;
     }
-  }, [setMicLevelThrottled]);
+  }, [teardownMicAndAudio, reattachMic]);
 
   // -----------------------------------------------
   // Auto-reconnect
@@ -918,8 +961,11 @@ export function useLiveSession(): UseLiveSessionReturn {
     if (statusRef.current === "ended" || !isReconnectingRef.current) return;
 
     try {
+      // FIX Bug 1: Stop mic BEFORE disconnecting old client.
+      // This prevents the AudioWorklet from firing frames into
+      // a dead WebSocket during the reconnect window.
+      teardownMicAndAudio();
       clientRef.current?.disconnect();
-      turnCompleteRef.current = false;
 
       const newClient = new GeminiLiveClient({
         model: data.model,
@@ -936,45 +982,41 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       await newClient.connect(handle || undefined);
 
+      // FIX Bug 2: Use different strategies based on whether we have
+      // a resumption handle.
+      //
+      // WITH handle: Session state is preserved server-side. Don't send
+      // a context update — the fabricated user+model turn pair was
+      // causing 1007 INVALID_ARGUMENT crashes. Instead, just let the
+      // user speak naturally. The session continues seamlessly.
+      //
+      // WITHOUT handle: Fresh session — greet to re-establish context.
       if (handle) {
-        newClient.sendContextUpdate(
-          "[SYSTEM: Connection was briefly interrupted. Continue the conversation naturally where you left off.]"
-        );
+        loggerRef.current?.log("reconnect:silent-resumption");
+        // Don't send anything — session context is preserved.
+        // Wait briefly for the server to settle.
+        await new Promise((r) => setTimeout(r, 500));
       } else {
+        loggerRef.current?.log("reconnect:fresh-greet");
         newClient.sendText(
           "[SYSTEM: Session reconnected. Greet the student briefly and let them know you're ready to continue.]"
         );
+        await waitForTurnComplete(newClient, 15000);
       }
 
-      await waitForTurnComplete(newClient, 15000);
-
-      if (audioRef.current) {
-        audioRef.current.stopMic();
-        audioRef.current.flush();
-
-        await audioRef.current.waitForIdle(5000);
-
-        await audioRef.current.startMic((base64) => {
-          newClient.sendAudio(base64);
-        });
-
-        if (audioRef.current.context && audioRef.current.micSourceNode) {
-          volumeRef.current?.stop();
-          const vol = new VolumeMonitor();
-          vol.start(
-            audioRef.current.context,
-            audioRef.current.micSourceNode,
-            setMicLevelThrottled
-          );
-          volumeRef.current = vol;
-        }
-      }
+      // Reattach mic to new client
+      await reattachMic(newClient);
 
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
 
-      loggerRef.current?.log("reconnect:success", { attempt: attempt + 1 });
+      loggerRef.current?.log("reconnect:success", { attempt: attempt + 1, hadHandle: !!handle });
     } catch (err) {
+      // FIX Bug 3: Always reset isReconnectingRef on failure so
+      // subsequent disconnect events can trigger the next retry
+      // instead of seeing alreadyReconnecting=true forever.
+      isReconnectingRef.current = false;
+
       loggerRef.current?.log("reconnect:failed", {
         attempt: attempt + 1,
         error: err instanceof Error ? err.message : String(err),
@@ -983,8 +1025,23 @@ export function useLiveSession(): UseLiveSessionReturn {
         `[useLiveSession] Reconnect attempt ${attempt + 1} failed:`,
         err
       );
+
+      // FIX Bug 3 continued: If we still have attempts left,
+      // schedule the next retry automatically.
+      if (reconnectAttemptRef.current < MAX_RECONNECT_ATTEMPTS) {
+        loggerRef.current?.log("reconnect:scheduling-next", {
+          nextAttempt: reconnectAttemptRef.current + 1,
+        });
+        attemptReconnect();
+      } else {
+        loggerRef.current?.log("reconnect:exhausted", {
+          attempts: MAX_RECONNECT_ATTEMPTS,
+        });
+        setStatus("error");
+        setError("Connection lost after multiple retries. Please click Try Again.");
+      }
     }
-  }, [setMicLevelThrottled]);
+  }, [teardownMicAndAudio, reattachMic]);
 
   // -----------------------------------------------
   // Event handler
