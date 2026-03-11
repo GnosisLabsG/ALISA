@@ -957,14 +957,15 @@ export function useLiveSession(): UseLiveSessionReturn {
     setStatus("reconnecting");
     setError(null);
 
+    // FIX Bug 1: Stop mic IMMEDIATELY when disconnect is detected,
+    // BEFORE the backoff delay. This prevents the AudioWorklet from
+    // firing frames into a dead WebSocket during the wait.
+    teardownMicAndAudio();
+
     await new Promise((r) => setTimeout(r, delay));
     if (statusRef.current === "ended" || !isReconnectingRef.current) return;
 
     try {
-      // FIX Bug 1: Stop mic BEFORE disconnecting old client.
-      // This prevents the AudioWorklet from firing frames into
-      // a dead WebSocket during the reconnect window.
-      teardownMicAndAudio();
       clientRef.current?.disconnect();
 
       const newClient = new GeminiLiveClient({
