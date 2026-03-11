@@ -27,8 +27,9 @@ export const MAX_ACCUMULATOR_MS = 5000;
 // Frames below this are considered echo/noise and silently dropped.
 // Real human speech into a mic is typically 0.1–0.5+ RMS.
 // Speaker echo bouncing back is typically 0.02–0.06 RMS.
-// Threshold of 0.08 filters echo while letting intentional speech through.
-export const ECHO_SUPPRESSION_THRESHOLD = 0.08;
+// Threshold of 0.04 is forgiving — normal conversational volume passes easily,
+// while quiet speaker echo (0.01–0.03) still gets filtered.
+export const ECHO_SUPPRESSION_THRESHOLD = 0.04;
 
 // Audio debug
 export const AUDIO_DEBUG = false;
