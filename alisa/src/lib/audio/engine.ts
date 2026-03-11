@@ -18,6 +18,14 @@
 //   - Worklet health check: auto-fallback to ScriptProcessor if worklet
 //     doesn't produce data within WORKLET_HEALTH_TIMEOUT_MS
 //
+// Echo suppression (v2.4):
+//   - When AI is speaking, mic frames are checked for RMS energy
+//   - Frames below the threshold (echo/noise) are silently dropped
+//   - Frames above the threshold (real human speech) are forwarded
+//   - This prevents Gemini's server-side VAD from triggering false
+//     interruptions due to speaker echo, while preserving the user's
+//     ability to intentionally interrupt by speaking at normal volume
+//
 // Background tab behavior (v2.3):
 //   - Mic tracks stay ENABLED when tab is hidden — audio continues
 //     streaming to Gemini so the user can keep talking while in
@@ -69,6 +77,34 @@ function audioLog(...args: unknown[]) {
   }
 }
 
+// -----------------------------------------------
+// Frame energy computation
+// -----------------------------------------------
+
+/**
+ * Compute RMS energy of a 16-bit PCM frame.
+ * Returns a value between 0 and 1.
+ * Real speech into a mic is typically 0.1–0.5+.
+ * Speaker echo bouncing back is typically 0.02–0.06.
+ */
+function computeFrameEnergy(buffer: ArrayBuffer): number {
+  const int16 = new Int16Array(buffer);
+  const len = int16.length;
+  if (len === 0) return 0;
+
+  let sum = 0;
+  // Sample every 4th value for speed — good enough for energy estimation
+  const step = 4;
+  let count = 0;
+  for (let i = 0; i < len; i += step) {
+    const normalized = int16[i] / 32768;
+    sum += normalized * normalized;
+    count++;
+  }
+
+  return Math.sqrt(sum / count);
+}
+
 export class AudioEngine {
   private audioContext: AudioContext | null = null;
   private micStream: MediaStream | null = null;
@@ -105,6 +141,14 @@ export class AudioEngine {
   // --- Capture gating (kept for tool-call audio gating in GeminiLiveClient) ---
   private _captureGated = false;
   private _gatedFrameCount = 0;
+
+  // --- Echo suppression ---
+  // When active, mic frames below the energy threshold are silently dropped.
+  // This filters speaker echo while allowing real speech through for interruption.
+  private _echoSuppressionActive = false;
+  private _echoSuppressionThreshold = 0;
+  private _suppressedFrameCount = 0;
+  private _passedFrameCount = 0;
 
   // --- Worklet health check ---
   private _workletHealthTimer: ReturnType<typeof setTimeout> | null = null;
@@ -152,6 +196,37 @@ export class AudioEngine {
     } else {
       audioLog(`Capture ungated — dropped ${this._gatedFrameCount} frames while gated`);
       this._gatedFrameCount = 0;
+    }
+  }
+
+  /**
+   * Enable/disable echo suppression.
+   *
+   * When active, mic frames are checked for RMS energy before forwarding.
+   * Frames below the threshold (echo/background noise) are silently dropped.
+   * Frames above (real human speech) are forwarded normally.
+   *
+   * This allows the user to interrupt the AI by speaking at normal volume
+   * while filtering out speaker echo that would cause false interruptions.
+   *
+   * @param active - Whether to enable echo suppression
+   * @param threshold - RMS energy threshold (0-1). Typical: 0.08
+   */
+  setEchoSuppression(active: boolean, threshold = 0) {
+    if (this._echoSuppressionActive === active) return;
+    this._echoSuppressionActive = active;
+    this._echoSuppressionThreshold = threshold;
+
+    if (active) {
+      this._suppressedFrameCount = 0;
+      this._passedFrameCount = 0;
+      audioLog(`Echo suppression ON — threshold: ${threshold}`);
+    } else {
+      audioLog(
+        `Echo suppression OFF — suppressed: ${this._suppressedFrameCount}, passed: ${this._passedFrameCount}`
+      );
+      this._suppressedFrameCount = 0;
+      this._passedFrameCount = 0;
     }
   }
 
@@ -412,6 +487,40 @@ export class AudioEngine {
     this._isMicActive = true;
   }
 
+  /**
+   * Shared mic frame handler — called by both worklet and ScriptProcessor paths.
+   * Applies capture gating and echo suppression before forwarding to the callback.
+   *
+   * Order of checks:
+   *   1. Hard gate (tool calls) — drops everything
+   *   2. Echo suppression (AI speaking) — drops quiet frames, passes loud ones
+   *   3. Forward to onAudioChunk callback
+   */
+  private handleMicFrame(pcmBuffer: ArrayBuffer) {
+    if (!this.onAudioChunk) return;
+
+    // Hard gate: drop everything (e.g. during tool calls)
+    if (this._captureGated) {
+      this._gatedFrameCount++;
+      return;
+    }
+
+    // Echo suppression: check frame energy during AI speech.
+    // Only frames with energy above the threshold (real human speech)
+    // are forwarded. Quiet echo from speakers is silently dropped.
+    if (this._echoSuppressionActive) {
+      const energy = computeFrameEnergy(pcmBuffer);
+      if (energy < this._echoSuppressionThreshold) {
+        this._suppressedFrameCount++;
+        return;
+      }
+      this._passedFrameCount++;
+    }
+
+    const base64 = this.arrayBufferToBase64(pcmBuffer);
+    this.onAudioChunk(base64);
+  }
+
   private startWorkletCapture() {
     if (!this.audioContext || !this.micSource) return;
 
@@ -423,7 +532,7 @@ export class AudioEngine {
     );
 
     (this.micNode as AudioWorkletNode).port.onmessage = (e) => {
-      if (e.data.type === "audio" && this.onAudioChunk) {
+      if (e.data.type === "audio") {
         // Mark that the worklet is alive and producing data
         if (!this._workletReceivedData) {
           this._workletReceivedData = true;
@@ -431,13 +540,8 @@ export class AudioEngine {
           console.log("[AudioEngine] Worklet health check passed — receiving audio data");
         }
 
-        // Gate check: silently drop frames if gated (e.g. during tool calls)
-        if (this._captureGated) {
-          this._gatedFrameCount++;
-          return;
-        }
-        const base64 = this.arrayBufferToBase64(e.data.data);
-        this.onAudioChunk(base64);
+        // Route through shared handler for gating + echo suppression
+        this.handleMicFrame(e.data.data);
       }
     };
 
@@ -518,12 +622,6 @@ export class AudioEngine {
       const input = e.inputBuffer.getChannelData(0);
       if (!this.onAudioChunk) return;
 
-      // Gate check: silently drop frames if gated
-      if (this._captureGated) {
-        this._gatedFrameCount++;
-        return;
-      }
-
       const downsampled = this.downsampleMic(input, inputRate, MIC_SAMPLE_RATE);
       const pcm = this.floatToInt16(downsampled);
 
@@ -535,8 +633,8 @@ export class AudioEngine {
         const chunk = new Int16Array(
           this._spBuffer.splice(0, this._spChunkSize)
         );
-        const base64 = this.arrayBufferToBase64(chunk.buffer);
-        this.onAudioChunk(base64);
+        // Route through shared handler for gating + echo suppression
+        this.handleMicFrame(chunk.buffer);
       }
     };
 
@@ -562,6 +660,9 @@ export class AudioEngine {
     this._isMicActive = false;
     this._captureGated = false;
     this._gatedFrameCount = 0;
+    this._echoSuppressionActive = false;
+    this._suppressedFrameCount = 0;
+    this._passedFrameCount = 0;
     this._spBuffer = [];
     this._workletReceivedData = false;
   }

@@ -53,6 +53,7 @@ import {
   MAX_TOOL_RESPONSE_CHARS,
   MAX_WHITEBOARD_SERIALIZED_CHARS,
   MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS,
+  ECHO_SUPPRESSION_THRESHOLD,
 } from "@/lib/constants";
 
 // Minimum interval between turn_complete events to be considered distinct.
@@ -202,6 +203,20 @@ export function useLiveSession(): UseLiveSessionReturn {
   const setAiStateDeduped = useCallback((next: LiveSessionState["aiState"]) => {
     if (aiStateRef.current !== next) {
       loggerRef.current?.log("ai:state", { from: aiStateRef.current, to: next });
+
+      // Echo suppression: activate when AI speaks, deactivate when idle.
+      // This filters out low-energy mic frames (speaker echo) while still
+      // allowing the user to interrupt by speaking at normal volume.
+      const audio = audioRef.current;
+      if (audio) {
+        if (next === "speaking") {
+          audio.setEchoSuppression(true, ECHO_SUPPRESSION_THRESHOLD);
+        } else if (next === "idle") {
+          audio.setEchoSuppression(false);
+        }
+        // "thinking" state: keep whatever was already set
+      }
+
       aiStateRef.current = next;
       setAiState(next);
     }

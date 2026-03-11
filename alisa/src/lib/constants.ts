@@ -22,6 +22,14 @@ export const PLAYBACK_IDLE_TIMEOUT_MS = 5000;
 // Audio config — accumulator backpressure
 export const MAX_ACCUMULATOR_MS = 5000;
 
+// Audio config — echo suppression
+// RMS energy threshold for mic frames during AI speech.
+// Frames below this are considered echo/noise and silently dropped.
+// Real human speech into a mic is typically 0.1–0.5+ RMS.
+// Speaker echo bouncing back is typically 0.02–0.06 RMS.
+// Threshold of 0.08 filters echo while letting intentional speech through.
+export const ECHO_SUPPRESSION_THRESHOLD = 0.08;
+
 // Audio debug
 export const AUDIO_DEBUG = false;
 
