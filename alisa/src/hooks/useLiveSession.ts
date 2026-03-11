@@ -18,6 +18,7 @@
 //     a single message to reduce noise in the conversation history
 //   - Budget-aware tool responses: search results and whiteboard
 //     serialization are truncated to prevent FUNCTION_PAYLOAD_TOO_LARGE
+//   - Structured session logging via SessionLogger
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -29,6 +30,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { GeminiLiveClient } from "@/lib/gemini";
 import type { GeminiLiveEvent, Tool } from "@/lib/gemini";
 import { AudioEngine, VolumeMonitor } from "@/lib/audio";
+import { SessionLogger } from "@/lib/session/logger";
 import type { SessionData } from "@/lib/session/store";
 import type {
   SessionConfig,
@@ -174,6 +176,9 @@ export function useLiveSession(): UseLiveSessionReturn {
   const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const whiteboardOpenRef = useRef(false);
 
+  // Logger
+  const loggerRef = useRef<SessionLogger | null>(null);
+
   // Context message queue + debounce
   const pendingContextQueue = useRef<string[]>([]);
   const contextDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -190,6 +195,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const aiStateRef = useRef<LiveSessionState["aiState"]>("idle");
   const setAiStateDeduped = useCallback((next: LiveSessionState["aiState"]) => {
     if (aiStateRef.current !== next) {
+      loggerRef.current?.log("ai:state", { from: aiStateRef.current, to: next });
       aiStateRef.current = next;
       setAiState(next);
     }
@@ -287,7 +293,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       ? batched.slice(0, MAX_CONTEXT_UPDATE_LENGTH) + "\n...[truncated]"
       : batched;
 
-    console.log(`[useLiveSession] Flushing ${messages.length} context message(s) as single batch`);
+    loggerRef.current?.log("context:flush", { count: messages.length, size: safeText.length });
     client.sendContextUpdate(safeText);
   }, []);
 
@@ -317,9 +323,10 @@ export function useLiveSession(): UseLiveSessionReturn {
     if (aiStateRef.current === "idle") {
       scheduleContextFlush();
     } else {
-      console.log(
-        `[useLiveSession] Queued context message (${pendingContextQueue.current.length} pending): "${safeText.slice(0, 60)}..."`
-      );
+      loggerRef.current?.log("context:queued", {
+        pending: pendingContextQueue.current.length,
+        preview: safeText.slice(0, 60),
+      });
     }
   }, [scheduleContextFlush]);
 
@@ -334,9 +341,7 @@ export function useLiveSession(): UseLiveSessionReturn {
 
     if (timeSinceToolCall < POST_TOOL_CONTEXT_FLUSH_DELAY_MS) {
       const remainingDelay = POST_TOOL_CONTEXT_FLUSH_DELAY_MS - timeSinceToolCall;
-      console.log(
-        `[useLiveSession] Post-tool cooldown — delaying context flush by ${remainingDelay}ms`
-      );
+      loggerRef.current?.log("context:post-tool-cooldown", { delayMs: remainingDelay });
 
       if (postToolFlushTimer.current) clearTimeout(postToolFlushTimer.current);
       postToolFlushTimer.current = setTimeout(() => {
@@ -357,8 +362,11 @@ export function useLiveSession(): UseLiveSessionReturn {
       const client = clientRef.current;
       if (!client) return;
 
+      const toolStart = Date.now();
       client.markToolCallPending();
       setAiStateDeduped("thinking");
+
+      loggerRef.current?.log("tool:exec-start", { id, name });
 
       try {
         await withTimeout(
@@ -366,7 +374,20 @@ export function useLiveSession(): UseLiveSessionReturn {
           TOOL_CALL_TIMEOUT_MS,
           name
         );
+
+        loggerRef.current?.log("tool:exec-done", {
+          id,
+          name,
+          durationMs: Date.now() - toolStart,
+        });
       } catch (err) {
+        loggerRef.current?.log("tool:exec-error", {
+          id,
+          name,
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - toolStart,
+        });
+
         console.error(`[useLiveSession] Tool call "${name}" failed:`, err);
         try {
           client.sendToolResponse(id, name, {
@@ -791,9 +812,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     if (!data || !client || goAwayReconnectRef.current) return;
 
     if (client.toolCallPending) {
-      console.log(
-        "[useLiveSession] GoAway received but tool call pending — deferring reconnect"
-      );
+      loggerRef.current?.log("reconnect:go-away-deferred", { reason: "tool-call-pending" });
       setTimeout(() => handleGoAwayReconnect(), 2000);
       return;
     }
@@ -801,10 +820,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     goAwayReconnectRef.current = true;
     const handle = client.resumptionHandle;
 
-    console.log(
-      "[useLiveSession] GoAway — proactively reconnecting with handle:",
-      handle?.slice(0, 20)
-    );
+    loggerRef.current?.log("reconnect:go-away-start", {
+      hasResumptionHandle: !!handle,
+    });
 
     try {
       client.disconnect();
@@ -819,6 +837,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       });
 
       newClient.on(handleEventRef.current);
+      if (loggerRef.current) newClient.setLogger(loggerRef.current);
       clientRef.current = newClient;
 
       await newClient.connect(handle || undefined);
@@ -846,8 +865,11 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
       }
 
-      console.log("[useLiveSession] GoAway reconnect succeeded");
+      loggerRef.current?.log("reconnect:go-away-success");
     } catch (err) {
+      loggerRef.current?.log("reconnect:go-away-failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
       console.error("[useLiveSession] GoAway reconnect failed:", err);
     } finally {
       goAwayReconnectRef.current = false;
@@ -868,6 +890,9 @@ export function useLiveSession(): UseLiveSessionReturn {
 
     if (attempt >= MAX_RECONNECT_ATTEMPTS) {
       isReconnectingRef.current = false;
+      loggerRef.current?.log("reconnect:exhausted", {
+        attempts: MAX_RECONNECT_ATTEMPTS,
+      });
       setStatus("error");
       setError(
         "Connection lost after multiple retries. Please click Try Again."
@@ -879,9 +904,12 @@ export function useLiveSession(): UseLiveSessionReturn {
     reconnectAttemptRef.current = attempt + 1;
     const delay = RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt);
 
-    console.log(
-      `[useLiveSession] Auto-reconnect attempt ${attempt + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms`
-    );
+    loggerRef.current?.log("reconnect:attempt", {
+      attempt: attempt + 1,
+      maxAttempts: MAX_RECONNECT_ATTEMPTS,
+      delayMs: delay,
+      hasResumptionHandle: !!handle,
+    });
 
     setStatus("reconnecting");
     setError(null);
@@ -903,6 +931,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       });
 
       newClient.on(handleEventRef.current);
+      if (loggerRef.current) newClient.setLogger(loggerRef.current);
       clientRef.current = newClient;
 
       await newClient.connect(handle || undefined);
@@ -943,7 +972,13 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
+
+      loggerRef.current?.log("reconnect:success", { attempt: attempt + 1 });
     } catch (err) {
+      loggerRef.current?.log("reconnect:failed", {
+        attempt: attempt + 1,
+        error: err instanceof Error ? err.message : String(err),
+      });
       console.error(
         `[useLiveSession] Reconnect attempt ${attempt + 1} failed:`,
         err
@@ -971,6 +1006,15 @@ export function useLiveSession(): UseLiveSessionReturn {
           const alreadyReconnecting = isReconnectingRef.current;
           const wasGoAway = goAwayReconnectRef.current;
 
+          loggerRef.current?.log("event:disconnected", {
+            code,
+            reason: event.reason,
+            isRetryable,
+            wasEnded,
+            alreadyReconnecting,
+            wasGoAway,
+          });
+
           if (wasEnded || wasGoAway) break;
 
           if (isRetryable && !alreadyReconnecting) {
@@ -997,6 +1041,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "interrupted":
+          loggerRef.current?.log("event:interrupted");
           turnCompleteRef.current = false;
           audioRef.current?.flush();
           transitionToIdle();
@@ -1015,16 +1060,23 @@ export function useLiveSession(): UseLiveSessionReturn {
             elapsed < dedupWindow &&
             !hadUserInputSinceLastTurn.current
           ) {
-            console.log(
-              `[useLiveSession] Ignoring duplicate turn_complete (${elapsed}ms since last, dedup window: ${dedupWindow}ms, no user input)`
-            );
+            loggerRef.current?.log("event:turn-complete-deduped", {
+              elapsedMs: elapsed,
+              dedupWindowMs: dedupWindow,
+            });
             break;
           }
 
           lastTurnCompleteAt.current = now;
           hadUserInputSinceLastTurn.current = false;
 
-          if (audioRef.current?.hasPendingAudio) {
+          const hasPending = audioRef.current?.hasPendingAudio;
+          loggerRef.current?.log("event:turn-complete", {
+            hasPendingAudio: hasPending,
+            deferred: !!hasPending,
+          });
+
+          if (hasPending) {
             turnCompleteRef.current = true;
           } else {
             turnCompleteRef.current = false;
@@ -1038,6 +1090,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "tool_call_cancelled":
+          loggerRef.current?.log("event:tool-call-cancelled", { ids: event.ids });
           clientRef.current?.forceResetToolCallState();
           turnCompleteRef.current = false;
           transitionToIdle();
@@ -1049,9 +1102,10 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         case "error":
           if (event.error.message.includes("stale") && !isReconnectingRef.current) {
-            console.warn("[useLiveSession] Stale connection detected, reconnecting...");
+            loggerRef.current?.log("event:stale-reconnect");
             attemptReconnect();
           } else {
+            loggerRef.current?.log("event:error", { message: event.error.message });
             setError(event.error.message);
             setStatus("error");
           }
@@ -1087,7 +1141,7 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setTimeout(() => {
         if (!client.isHealthy && !isReconnectingRef.current && statusRef.current === "connected") {
-          console.warn("[useLiveSession] Tab visible — connection unhealthy, reconnecting...");
+          loggerRef.current?.log("health:tab-visible-unhealthy");
           attemptReconnect();
         }
       }, 1000);
@@ -1109,6 +1163,15 @@ export function useLiveSession(): UseLiveSessionReturn {
       tools: unknown[];
       voice: string;
     }) => {
+      // Create session logger
+      const logger = new SessionLogger(sessionIdRef.current);
+      loggerRef.current = logger;
+      logger.log("session:init", {
+        model: sessionData.model,
+        voice: sessionData.voice,
+        toolCount: (sessionData.tools as unknown[]).length,
+      });
+
       sessionDataRef.current = sessionData;
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
@@ -1121,10 +1184,12 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       const audio = new AudioEngine();
       await audio.init();
+      logger.log("audio:init", { sampleRate: audio.context?.sampleRate });
 
       audio.onPlaybackIdle = () => {
         if (turnCompleteRef.current) {
           turnCompleteRef.current = false;
+          logger.log("audio:playback-idle-deferred");
           transitionToIdle();
         }
       };
@@ -1140,6 +1205,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         temperature: 0.7,
       });
 
+      client.setLogger(logger);
       client.on(handleEvent);
       clientRef.current = client;
 
@@ -1157,6 +1223,8 @@ export function useLiveSession(): UseLiveSessionReturn {
         hadUserInputSinceLastTurn.current = true;
         client.sendAudio(base64);
       });
+
+      logger.log("audio:mic-started");
 
       if (audio.context && audio.micSourceNode) {
         const vol = new VolumeMonitor();
@@ -1227,6 +1295,11 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // --- End session ---
   const endSession = useCallback(() => {
+    loggerRef.current?.log("session:end", {
+      durationMs: loggerRef.current?.elapsed,
+      totalEvents: loggerRef.current?.size,
+    });
+
     setStatus("ended");
     isReconnectingRef.current = false;
     goAwayReconnectRef.current = false;
@@ -1270,6 +1343,9 @@ export function useLiveSession(): UseLiveSessionReturn {
         console.warn("[useLiveSession] Cleanup failed:", err)
       );
     }
+
+    // NOTE: logger is intentionally NOT cleared here so the debug panel
+    // can still display the full timeline after session ends.
   }, [setAiStateDeduped]);
 
   const sendText = useCallback((text: string) => {
@@ -1386,6 +1462,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     setDocumentUploadStatus("uploading");
     setDocumentUploadError(null);
 
+    const uploadStart = Date.now();
+    loggerRef.current?.log("upload:start", { fileName: file.name, size: file.size });
+
     queueContextMessage(
       `[UPLOAD_EVENT: STARTED] filename: "${file.name}"`
     );
@@ -1421,6 +1500,12 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setDocumentUploadStatus("done");
 
+      loggerRef.current?.log("upload:complete", {
+        fileName: result.title || result.fileName,
+        chunks: result.chunkCount,
+        durationMs: Date.now() - uploadStart,
+      });
+
       queueContextMessage(
         `[UPLOAD_EVENT: COMPLETE] filename: "${result.title || result.fileName}", chunks: ${result.chunkCount}`
       );
@@ -1430,6 +1515,12 @@ export function useLiveSession(): UseLiveSessionReturn {
       const msg = err instanceof Error ? err.message : "Upload failed";
       setDocumentUploadStatus("error");
       setDocumentUploadError(msg);
+
+      loggerRef.current?.log("upload:failed", {
+        fileName: file.name,
+        error: msg,
+        durationMs: Date.now() - uploadStart,
+      });
 
       queueContextMessage(
         `[UPLOAD_EVENT: FAILED] filename: "${file.name}", error: "${msg}"`
@@ -1457,6 +1548,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     documentUploadError,
     whiteboardHideRequested,
     whiteboardShowRequested,
+    logger: loggerRef.current,
     startSession,
     connectWithData,
     endSession,

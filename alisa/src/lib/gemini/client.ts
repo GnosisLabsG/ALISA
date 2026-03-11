@@ -13,6 +13,7 @@
 //   - Context-only updates via sendContextUpdate (prevents duplicate responses)
 //   - Tool response size safety net: truncates oversized payloads to prevent
 //     FUNCTION_PAYLOAD_TOO_LARGE errors from the Live API
+//   - Structured session logging via SessionLogger
 
 import type {
   GeminiLiveConfig,
@@ -29,6 +30,7 @@ import {
   WS_STALE_TIMEOUT_MS,
   MAX_TOOL_RESPONSE_CHARS,
 } from "@/lib/constants";
+import type { SessionLogger } from "@/lib/session/logger";
 
 type EventHandler = (event: GeminiLiveEvent) => void;
 
@@ -53,8 +55,16 @@ export class GeminiLiveClient {
   private _lastMessageAt = 0;
   private _visibilityHandler: (() => void) | null = null;
 
+  // Logger
+  private logger: SessionLogger | null = null;
+
   constructor(config: GeminiLiveConfig) {
     this.config = config;
+  }
+
+  /** Attach a session logger. Call before connect(). */
+  setLogger(logger: SessionLogger) {
+    this.logger = logger;
   }
 
   get isConnected() {
@@ -113,12 +123,18 @@ export class GeminiLiveClient {
     this._audioDropCount = 0;
     this._lastMessageAt = 0;
 
+    this.logger?.log("ws:connecting", {
+      model: this.config.model,
+      hasResumptionHandle: !!resumptionHandle,
+    });
+
     return new Promise((resolve, reject) => {
       const wsUrl = `${WS_BASE}/ws/google.ai.generativelanguage.${GEMINI_API_VERSION}.GenerativeService.BidiGenerateContent?key=${this.config.apiKey}`;
 
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
+        this.logger?.log("ws:open");
         this.sendSetup(resumptionHandle);
       };
 
@@ -129,6 +145,7 @@ export class GeminiLiveClient {
 
       this.ws.onerror = () => {
         const err = new Error("WebSocket error");
+        this.logger?.log("ws:error", { message: err.message });
         this.emit({ type: "error", error: err });
         reject(err);
       };
@@ -139,6 +156,13 @@ export class GeminiLiveClient {
         this.stopHealthCheck();
         this._lastCloseCode = e.code;
         this._lastCloseReason = e.reason || "Connection closed";
+
+        this.logger?.log("ws:closed", {
+          code: e.code,
+          reason: e.reason || "Connection closed",
+          wasClean: e.wasClean,
+        });
+
         this.emit({
           type: "disconnected",
           reason: e.reason || "Connection closed",
@@ -149,6 +173,7 @@ export class GeminiLiveClient {
   }
 
   disconnect() {
+    this.logger?.log("ws:disconnect-requested");
     this.stopHealthCheck();
     if (this.ws) {
       this.ws.close();
@@ -170,7 +195,7 @@ export class GeminiLiveClient {
     if (typeof document !== "undefined") {
       this._visibilityHandler = () => {
         if (document.visibilityState === "visible") {
-          console.log("[GeminiLive] Tab visible — running health check");
+          this.logger?.log("health:visibility-check", { trigger: "tab-visible" });
           setTimeout(() => this.runHealthCheck(), 500);
         }
       };
@@ -193,9 +218,11 @@ export class GeminiLiveClient {
     if (!this._isConnected) return;
 
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      console.warn(
-        `[GeminiLive] Health check: socket not open (readyState: ${this.ws?.readyState})`
-      );
+      this.logger?.log("health:failed", {
+        reason: "socket-not-open",
+        readyState: this.ws?.readyState,
+      });
+
       this._isConnected = false;
       this.forceResetToolCallState();
       this.stopHealthCheck();
@@ -210,9 +237,7 @@ export class GeminiLiveClient {
     if (this._lastMessageAt > 0) {
       const elapsed = Date.now() - this._lastMessageAt;
       if (elapsed > WS_STALE_TIMEOUT_MS) {
-        console.warn(
-          `[GeminiLive] Health check: no messages for ${(elapsed / 1000).toFixed(0)}s — connection may be stale`
-        );
+        this.logger?.log("health:stale", { silentForMs: elapsed });
         this.emit({
           type: "error",
           error: new Error(
@@ -229,7 +254,7 @@ export class GeminiLiveClient {
     this._toolCallCount++;
     if (this._toolCallCount === 1) {
       this._audioDropCount = 0;
-      console.log("[GeminiLive] Tool call pending — gating audio input");
+      this.logger?.log("gate:audio-gated", { pendingToolCalls: this._toolCallCount });
     }
   }
 
@@ -237,30 +262,29 @@ export class GeminiLiveClient {
     this._toolCallCount = Math.max(0, this._toolCallCount - 1);
 
     if (this._toolCallCount === 0) {
-      if (this._audioDropCount > 0) {
-        console.log(
-          `[GeminiLive] All tool calls resolved — dropped ${this._audioDropCount} audio frames`
-        );
-      }
+      this.logger?.log("gate:audio-ungated", {
+        droppedFrames: this._audioDropCount,
+        flushedMessages: this._pendingMessages.length,
+      });
       this._audioDropCount = 0;
 
       if (this._pendingMessages.length > 0) {
-        console.log(
-          `[GeminiLive] Flushing ${this._pendingMessages.length} queued message(s)`
-        );
         for (const msg of this._pendingMessages) {
           this.send(msg);
         }
         this._pendingMessages = [];
       }
-    } else {
-      console.log(
-        `[GeminiLive] Tool call resolved, ${this._toolCallCount} still pending`
-      );
     }
   }
 
   forceResetToolCallState() {
+    if (this._toolCallCount > 0) {
+      this.logger?.log("gate:force-reset", {
+        pendingToolCalls: this._toolCallCount,
+        droppedFrames: this._audioDropCount,
+        queuedMessages: this._pendingMessages.length,
+      });
+    }
     this._toolCallCount = 0;
     this._audioDropCount = 0;
     this._pendingMessages = [];
@@ -300,6 +324,13 @@ export class GeminiLiveClient {
       setup.setup.tools = this.config.tools;
     }
 
+    this.logger?.log("ws:setup-sent", {
+      model: this.config.model,
+      voice: this.config.voice,
+      hasResumption: !!resumptionHandle,
+      toolCount: this.config.tools?.length ?? 0,
+    });
+
     this.send(setup);
   }
 
@@ -327,18 +358,16 @@ export class GeminiLiveClient {
     try {
       msg = JSON.parse(text);
     } catch {
-      console.warn(
-        "[GeminiLive] Failed to parse message:",
-        text.slice(0, 200)
-      );
+      this.logger?.log("ws:parse-error", { preview: text.slice(0, 200) });
       return;
     }
 
-    // Setup complete — start health monitoring
+    // Setup complete
     if (msg.setupComplete) {
       this._isConnected = true;
       this._lastMessageAt = Date.now();
       this.startHealthCheck();
+      this.logger?.log("ws:connected");
       this.emit({ type: "connected" });
       onSetupComplete?.();
       return;
@@ -346,9 +375,7 @@ export class GeminiLiveClient {
 
     // GoAway
     if (msg.goAway) {
-      console.warn(
-        `[GeminiLive] GoAway received — connection closing in ${msg.goAway.timeLeft}`
-      );
+      this.logger?.log("ws:go-away", { timeLeft: msg.goAway.timeLeft });
       this.emit({
         type: "go_away",
         timeLeft: msg.goAway.timeLeft,
@@ -358,6 +385,9 @@ export class GeminiLiveClient {
     // Session resumption
     if (msg.sessionResumptionUpdate?.newHandle) {
       this._resumptionHandle = msg.sessionResumptionUpdate.newHandle;
+      this.logger?.log("ws:resumption-handle", {
+        handlePrefix: this._resumptionHandle.slice(0, 20),
+      });
       this.emit({
         type: "session_resumption",
         handle: this._resumptionHandle,
@@ -367,6 +397,11 @@ export class GeminiLiveClient {
     // Tool calls
     if (msg.toolCall) {
       for (const fc of msg.toolCall.functionCalls) {
+        this.logger?.log("tool:call-received", {
+          id: fc.id,
+          name: fc.name,
+          argsPreview: JSON.stringify(fc.args).slice(0, 120),
+        });
         this.emit({
           type: "tool_call",
           id: fc.id,
@@ -379,6 +414,7 @@ export class GeminiLiveClient {
 
     // Tool call cancellation
     if (msg.toolCallCancellation) {
+      this.logger?.log("tool:cancelled", { ids: msg.toolCallCancellation.ids });
       this.emit({
         type: "tool_call_cancelled",
         ids: msg.toolCallCancellation.ids,
@@ -391,6 +427,7 @@ export class GeminiLiveClient {
       const sc = msg.serverContent;
 
       if (sc.interrupted) {
+        this.logger?.log("ai:interrupted");
         this.emit({ type: "interrupted" });
         return;
       }
@@ -403,12 +440,14 @@ export class GeminiLiveClient {
           }
 
           if (part.text) {
+            this.logger?.log("ai:text", { preview: part.text.slice(0, 100) });
             this.emit({ type: "text", text: part.text });
           }
         }
       }
 
       if (sc.turnComplete) {
+        this.logger?.log("ai:turn-complete");
         this.emit({ type: "turn_complete" });
       }
     }
@@ -436,6 +475,8 @@ export class GeminiLiveClient {
   }
 
   sendText(text: string, role: "user" | "model" = "user", turnComplete = true) {
+    this.logger?.log("send:text", { role, preview: text.slice(0, 80) });
+
     const msg: ClientContentMessage = {
       clientContent: {
         turns: [{ role, parts: [{ text }] }],
@@ -444,9 +485,6 @@ export class GeminiLiveClient {
     };
 
     if (this.toolCallPending) {
-      console.log(
-        `[GeminiLive] Queuing sendText during tool call: "${text.slice(0, 60)}..."`
-      );
       this._pendingMessages.push(msg);
       return;
     }
@@ -454,15 +492,9 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
-  /**
-   * Send a context-only update that should NOT trigger a spoken response.
-   *
-   * Strategy: send as a completed user+model exchange so Gemini ingests
-   * the context without treating it as a new user turn that needs a reply.
-   *
-   * Use for: whiteboard state, upload events, edit notifications.
-   */
   sendContextUpdate(text: string) {
+    this.logger?.log("send:context", { preview: text.slice(0, 80) });
+
     const msg: ClientContentMessage = {
       clientContent: {
         turns: [
@@ -474,9 +506,6 @@ export class GeminiLiveClient {
     };
 
     if (this.toolCallPending) {
-      console.log(
-        `[GeminiLive] Queuing context update during tool call: "${text.slice(0, 60)}..."`
-      );
       this._pendingMessages.push(msg);
       return;
     }
@@ -484,12 +513,6 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
-  /**
-   * Send a tool response back to Gemini.
-   * Includes a safety net: if the serialized payload exceeds
-   * MAX_TOOL_RESPONSE_CHARS, the largest string fields are
-   * truncated to prevent FUNCTION_PAYLOAD_TOO_LARGE errors.
-   */
   sendToolResponse(
     id: string,
     name: string,
@@ -499,11 +522,19 @@ export class GeminiLiveClient {
     let safeResponse = response;
 
     if (serialized.length > MAX_TOOL_RESPONSE_CHARS) {
-      console.warn(
-        `[GeminiLive] Tool response "${name}" too large (${serialized.length} chars), truncating`
-      );
+      this.logger?.log("tool:response-truncated", {
+        name,
+        originalSize: serialized.length,
+        limit: MAX_TOOL_RESPONSE_CHARS,
+      });
       safeResponse = truncateToolResponse(response, MAX_TOOL_RESPONSE_CHARS);
     }
+
+    this.logger?.log("tool:response-sent", {
+      id,
+      name,
+      size: JSON.stringify(safeResponse).length,
+    });
 
     const msg: ToolResponseMessage = {
       toolResponse: {
@@ -514,6 +545,8 @@ export class GeminiLiveClient {
   }
 
   sendImage(base64Data: string, mimeType: string, text?: string) {
+    this.logger?.log("send:image", { mimeType, hasText: !!text });
+
     const parts: ClientContentMessage["clientContent"]["turns"][0]["parts"] = [
       { inlineData: { mimeType, data: base64Data } },
     ];
@@ -527,7 +560,6 @@ export class GeminiLiveClient {
     };
 
     if (this.toolCallPending) {
-      console.log("[GeminiLive] Queuing sendImage during tool call");
       this._pendingMessages.push(msg);
       return;
     }
@@ -539,7 +571,7 @@ export class GeminiLiveClient {
 
   private send(data: unknown) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      console.warn("[GeminiLive] Cannot send, WebSocket not open");
+      this.logger?.log("send:failed", { reason: "ws-not-open" });
       return;
     }
     this.ws.send(JSON.stringify(data));
@@ -548,9 +580,6 @@ export class GeminiLiveClient {
 
 // -----------------------------------------------
 // Tool response truncation safety net
-//
-// Walks the response object and truncates the largest string
-// fields until the total serialized size fits under the limit.
 // -----------------------------------------------
 
 function truncateToolResponse(
@@ -559,7 +588,6 @@ function truncateToolResponse(
 ): Record<string, unknown> {
   const clone = { ...response };
 
-  // Find all string fields and sort by length (largest first)
   const stringFields: { key: string; len: number }[] = [];
   for (const [key, val] of Object.entries(clone)) {
     if (typeof val === "string") {
@@ -568,7 +596,6 @@ function truncateToolResponse(
   }
   stringFields.sort((a, b) => b.len - a.len);
 
-  // Progressively truncate the largest field until we fit
   for (const field of stringFields) {
     const currentSize = JSON.stringify(clone).length;
     if (currentSize <= maxChars) break;
@@ -584,9 +611,6 @@ function truncateToolResponse(
 
 // -----------------------------------------------
 // Fast base64 → ArrayBuffer decoder
-//
-// Uses Uint8Array + lookup table instead of atob() + charCodeAt loop.
-// ~3-5x faster on the hot path (called 10+ times/sec during speech).
 // -----------------------------------------------
 
 const B64_LOOKUP = new Uint8Array(128);

@@ -1,6 +1,7 @@
 // src/hooks/useLiveSession.types.ts
 
 import type { SessionData } from "@/lib/session/store";
+import type { SessionLogger } from "@/lib/session/logger";
 
 export type SessionStatus =
   | "idle"
@@ -22,11 +23,8 @@ export type DocumentUploadStatus =
   | "error";
 
 export interface WhiteboardUserEdit {
-  /** What the text was before the edit */
   oldText: string;
-  /** What the user changed it to */
   newText: string;
-  /** When the edit happened */
   timestamp: number;
 }
 
@@ -36,12 +34,8 @@ export interface WhiteboardItem {
   content: string;
   title?: string;
   addedAt: number;
-
-  // Phase 3: Interactive input zones
   inputs?: Record<string, string>;
   locked?: boolean;
-
-  // Phase 4: User edit tracking
   userEdits?: WhiteboardUserEdit[];
 }
 
@@ -73,6 +67,8 @@ export interface LiveSessionState {
   documentUploadError: string | null;
   whiteboardHideRequested: boolean;
   whiteboardShowRequested: boolean;
+  /** Session logger instance — null before session starts */
+  logger: SessionLogger | null;
 }
 
 export interface LiveSessionActions {
@@ -91,7 +87,6 @@ export interface LiveSessionActions {
   clearWhiteboardShowRequest: () => void;
   notifyWhiteboardState: (open: boolean) => void;
   updateWhiteboardInput: (itemId: string, inputId: string, value: string) => void;
-  /** User manually edits a whiteboard section's content. Tracks the diff and notifies AI. */
   editWhiteboardContent: (itemId: string, newContent: string) => void;
 }
 

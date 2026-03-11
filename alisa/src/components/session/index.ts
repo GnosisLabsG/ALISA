@@ -7,3 +7,4 @@ export { SessionOverlay } from "./SessionOverlay";
 export { Whiteboard } from "./whiteboard";
 export { WhiteboardModal } from "./WhiteboardModal";
 export { DraggableOrb } from "./DraggableOrb";
+export { DebugPanel } from "./DebugPanel";

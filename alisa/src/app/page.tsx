@@ -13,7 +13,7 @@ import {
   type DocumentItem,
   type StartButtonState,
 } from "@/components/landing";
-import { VoiceOrb, WhiteboardModal, DraggableOrb } from "@/components/session";
+import { VoiceOrb, WhiteboardModal, DraggableOrb, DebugPanel } from "@/components/session";
 import {
   X,
   Loader2,
@@ -644,8 +644,12 @@ export default function Page() {
         accept=".pdf,.docx,.txt,.md"
         onChange={handleFileChange}
       />
+
       {/* ====== INFO BUTTON (landing only) ====== */}
       {!leaving && <InfoButton />}
+
+      {/* ====== DEBUG PANEL (Ctrl+Shift+D or ?debug=1) ====== */}
+      <DebugPanel logger={session.logger} />
     </div>
   );
 }
