@@ -222,10 +222,26 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
       }
 
+      // Camera frame gating: stop sending video frames while AI is speaking
+      // or thinking. Continuous video frames during AI speech confuse the
+      // model's response generation, causing silent/truncated audio output.
+      // The camera stream and preview stay alive — only frame *sending* stops.
+      if (next === "speaking" || next === "thinking") {
+        cameraGatedRef.current = true;
+      } else if (next === "idle") {
+        cameraGatedRef.current = false;
+      }
+
       aiStateRef.current = next;
       setAiState(next);
     }
   }, []);
+
+  // Camera frame gating — skip sending frames while AI is speaking/thinking.
+  // The camera stream stays alive (preview works) but frames aren't forwarded
+  // to Gemini, preventing the model from interpreting continuous video input
+  // as ongoing user input which truncates/silences audio responses.
+  const cameraGatedRef = useRef(false);
 
   // Reconnection
   const reconnectAttemptRef = useRef(0);
@@ -1401,6 +1417,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     // Stop camera
     cameraRef.current?.stop();
     cameraRef.current = null;
+    cameraGatedRef.current = false;
     setCameraActive(false);
     setCameraStream(null);
 
@@ -1559,9 +1576,21 @@ export function useLiveSession(): UseLiveSessionReturn {
         cameraRef.current = cam;
 
         const stream = await cam.start((base64Jpeg) => {
-          // Send each frame to Gemini via the current client ref
-          clientRef.current?.sendVideoFrame(base64Jpeg);
+          // Only send frames when not gated (AI is idle/listening).
+          // During AI speech/thinking, frames are silently dropped to
+          // prevent the model from interpreting video as ongoing input.
+          if (!cameraGatedRef.current) {
+            clientRef.current?.sendVideoFrame(base64Jpeg);
+          }
         }, facingMode);
+
+        // Defensive: on some devices/browsers, opening a second getUserMedia
+        // stream (video) can cause the existing AudioContext to suspend.
+        // Resume it to ensure audio playback continues working.
+        if (audioRef.current?.context?.state === "suspended") {
+          loggerRef.current?.log("camera:resuming-audio-context");
+          await audioRef.current.context.resume();
+        }
 
         setCameraActive(true);
         setCameraStream(stream);
@@ -1598,6 +1627,7 @@ export function useLiveSession(): UseLiveSessionReturn {
 
     cam.stop();
     cameraRef.current = null;
+    cameraGatedRef.current = false;
     setCameraActive(false);
     setCameraStream(null);
 
