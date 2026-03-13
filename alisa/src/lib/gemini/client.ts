@@ -517,6 +517,19 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
+  /**
+   * Send a context-only update to inject information into the conversation
+   * history without triggering a model response.
+   *
+   * Uses a user turn with turnComplete: false so the model treats it as
+   * background context rather than a prompt requiring a response.
+   *
+   * IMPORTANT: The previous implementation included a fabricated model turn
+   * with text (role: "model", text: "[acknowledged]"). This causes 1007
+   * INVALID_ARGUMENT crashes with native audio models because the model
+   * is configured for AUDIO-only output — a model turn containing text
+   * contradicts that configuration and the server rejects it.
+   */
   sendContextUpdate(text: string) {
     this.logger?.log("send:context", { preview: text.slice(0, 80) });
 
@@ -524,9 +537,8 @@ export class GeminiLiveClient {
       clientContent: {
         turns: [
           { role: "user", parts: [{ text }] },
-          { role: "model", parts: [{ text: "[acknowledged]" }] },
         ],
-        turnComplete: true,
+        turnComplete: false,
       },
     };
 
