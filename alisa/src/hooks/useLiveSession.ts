@@ -32,6 +32,11 @@
 //   - Interactive canvas: CanvasBridge places AI content on Excalidraw canvas,
 //     CanvasSnapshotEngine captures user drawings and sends to Gemini
 //   - Capabilities showcase: show_capabilities tool triggers visual ring
+//   - Ghost turn loop prevention: tracks whether model produced audio in each
+//     turn. Empty turn_complete events (no audio) skip context flush to break
+//     the feedback loop: empty turn → flush → empty turn → flush...
+//   - Reconnect cooldown: prevents rapid stale→reconnect→stale cycles after
+//     silent resumption by enforcing a minimum gap between reconnect attempts
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -67,6 +72,8 @@ import {
   ATTACHMENT_DOCUMENT_TYPES,
   ATTACHMENT_IMAGE_TYPES,
   MAX_IMAGE_SIZE_MB,
+  MAX_CONSECUTIVE_EMPTY_TURNS,
+  RECONNECT_COOLDOWN_MS,
 } from "@/lib/constants";
 import { NON_BLOCKING_TOOLS, WHEN_IDLE_TOOLS } from "@/lib/session/tools";
 
@@ -232,6 +239,18 @@ export function useLiveSession(): UseLiveSessionReturn {
   // Turn-complete deduplication
   const lastTurnCompleteAt = useRef(0);
   const hadUserInputSinceLastTurn = useRef(false);
+
+  // Ghost turn loop detection: tracks whether the model produced any audio
+  // in the current turn. A turn_complete with no audio is an "empty turn" —
+  // likely caused by our sendContextUpdate triggering a vacuous model response.
+  // We avoid flushing context again on empty turns to break the loop.
+  const hadAudioInCurrentTurn = useRef(false);
+  const consecutiveEmptyTurns = useRef(0);
+
+  // Reconnect cooldown: prevents rapid stale→reconnect→stale cycles.
+  // After a successful reconnect, we record the time. If a disconnect
+  // happens within RECONNECT_COOLDOWN_MS, we don't auto-reconnect.
+  const reconnectCompletedAt = useRef(0);
 
   // Post-tool-call tracking for duplicate response mitigation
   const lastToolCallResolvedAt = useRef(0);
@@ -406,8 +425,20 @@ export function useLiveSession(): UseLiveSessionReturn {
   // Transition to idle (shared logic)
   // -----------------------------------------------
 
-  const transitionToIdle = useCallback(() => {
+  const transitionToIdle = useCallback((skipFlush = false) => {
     setAiStateDeduped("idle");
+
+    // When skipFlush is true, we go idle but don't send any context.
+    // This breaks the ghost turn loop: empty turn_complete → flush → empty turn_complete.
+    // The queued context messages stay in the queue and will be flushed
+    // on the next REAL turn (one that contained audio).
+    if (skipFlush) {
+      loggerRef.current?.log("context:flush-skipped", {
+        reason: "empty-turn",
+        pending: pendingContextQueue.current.length,
+      });
+      return;
+    }
 
     const timeSinceToolCall = Date.now() - lastToolCallResolvedAt.current;
 
@@ -1031,6 +1062,11 @@ export function useLiveSession(): UseLiveSessionReturn {
       await reattachMic(newClient);
       reattachCamera(newClient);
 
+      // Reset timestamps so the health checker doesn't immediately flag
+      // this fresh connection as stale.
+      reconnectCompletedAt.current = Date.now();
+      newClient.resetLastMessageTime();
+
       loggerRef.current?.log("reconnect:go-away-success");
     } catch (err) {
       loggerRef.current?.log("reconnect:go-away-failed", {
@@ -1121,6 +1157,11 @@ export function useLiveSession(): UseLiveSessionReturn {
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
 
+      // Reset timestamps so the health checker doesn't immediately flag
+      // this fresh connection as stale after silent resumption.
+      reconnectCompletedAt.current = Date.now();
+      newClient.resetLastMessageTime();
+
       loggerRef.current?.log("reconnect:success", { attempt: attempt + 1, hadHandle: !!handle });
     } catch (err) {
       isReconnectingRef.current = false;
@@ -1159,6 +1200,9 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "connected":
           setStatus("connected");
           setError(null);
+          // Reset ghost turn tracking on fresh connection
+          hadAudioInCurrentTurn.current = false;
+          consecutiveEmptyTurns.current = 0;
           break;
 
         case "disconnected": {
@@ -1181,7 +1225,20 @@ export function useLiveSession(): UseLiveSessionReturn {
           if (wasEnded || wasGoAway) break;
 
           if (isRetryable && !alreadyReconnecting) {
-            attemptReconnect();
+            // Cooldown: don't auto-reconnect if we just finished one.
+            // This prevents the stale→reconnect→stale rapid cycle that
+            // happens when silent resumption succeeds but no messages flow.
+            const sinceLastReconnect = Date.now() - reconnectCompletedAt.current;
+            if (sinceLastReconnect < RECONNECT_COOLDOWN_MS && reconnectCompletedAt.current > 0) {
+              loggerRef.current?.log("reconnect:cooldown-active", {
+                sinceLastMs: sinceLastReconnect,
+                cooldownMs: RECONNECT_COOLDOWN_MS,
+              });
+              setStatus("error");
+              setError("Connection lost. Please try again.");
+            } else {
+              attemptReconnect();
+            }
           } else if (!alreadyReconnecting) {
             if (event.reason?.includes("health check") && !alreadyReconnecting) {
               attemptReconnect();
@@ -1194,6 +1251,9 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "audio":
+          // Track that this turn has real audio content.
+          // Used by turn_complete to detect ghost/empty turns.
+          hadAudioInCurrentTurn.current = true;
           setAiStateDeduped("speaking");
           turnCompleteRef.current = false;
           audioRef.current?.playAudio(event.data);
@@ -1205,9 +1265,15 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         case "interrupted":
           loggerRef.current?.log("event:interrupted");
+          // Reset ghost turn tracking — an interrupt is a real user action
+          hadAudioInCurrentTurn.current = false;
+          consecutiveEmptyTurns.current = 0;
           turnCompleteRef.current = false;
           audioRef.current?.flush();
-          transitionToIdle();
+          // After an interrupt, skip context flush. The user just spoke over
+          // the AI, so flushing context now would trigger an unwanted empty
+          // response from the model. Context stays queued for next real turn.
+          transitionToIdle(true);
           break;
 
         case "turn_complete": {
@@ -1233,6 +1299,49 @@ export function useLiveSession(): UseLiveSessionReturn {
           lastTurnCompleteAt.current = now;
           hadUserInputSinceLastTurn.current = false;
 
+          // ---- Ghost turn detection ----
+          // Check if the model produced ANY audio during this turn.
+          // An empty turn (no audio) means the model responded with silence,
+          // likely triggered by our sendContextUpdate two-step approach.
+          // We must NOT flush context again or we'll create an infinite loop:
+          //   empty turn → flush → empty turn → flush → ...
+          const wasEmptyTurn = !hadAudioInCurrentTurn.current;
+          hadAudioInCurrentTurn.current = false; // Reset for next turn
+
+          if (wasEmptyTurn) {
+            consecutiveEmptyTurns.current++;
+            loggerRef.current?.log("event:turn-complete-empty", {
+              consecutive: consecutiveEmptyTurns.current,
+              pendingContext: pendingContextQueue.current.length,
+            });
+
+            // Always skip context flush on empty turns to prevent the loop.
+            // Context messages stay queued and will be flushed on the next
+            // real turn (one that actually contained audio).
+            const hasPendingAudio = audioRef.current?.hasPendingAudio;
+            if (hasPendingAudio) {
+              turnCompleteRef.current = true;
+            } else {
+              turnCompleteRef.current = false;
+              transitionToIdle(true); // skipFlush = true
+            }
+
+            // After too many consecutive empty turns, purge the context queue.
+            // These stale context messages (whiteboard state, camera state, etc.)
+            // are what's causing the loop — they're outdated by now anyway.
+            if (consecutiveEmptyTurns.current >= MAX_CONSECUTIVE_EMPTY_TURNS) {
+              loggerRef.current?.log("event:empty-turn-loop-broken", {
+                consecutive: consecutiveEmptyTurns.current,
+                droppedContext: pendingContextQueue.current.length,
+              });
+              pendingContextQueue.current = [];
+            }
+            break;
+          }
+
+          // ---- Normal turn (had audio) ----
+          consecutiveEmptyTurns.current = 0;
+
           const hasPending = audioRef.current?.hasPendingAudio;
           loggerRef.current?.log("event:turn-complete", {
             hasPendingAudio: hasPending,
@@ -1243,7 +1352,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             turnCompleteRef.current = true;
           } else {
             turnCompleteRef.current = false;
-            transitionToIdle();
+            transitionToIdle(); // Normal flush
           }
           break;
         }
@@ -1259,14 +1368,34 @@ export function useLiveSession(): UseLiveSessionReturn {
           transitionToIdle();
           break;
 
+        case "generation_complete":
+          // The model finished generating content for this turn.
+          // Fires BEFORE turn_complete. Useful for diagnostics:
+          // if generation_complete fires but no audio was received,
+          // the model generated an empty response server-side.
+          loggerRef.current?.log("event:generation-complete", {
+            hadAudio: hadAudioInCurrentTurn.current,
+          });
+          break;
+
         case "go_away":
           handleGoAwayReconnect();
           break;
 
         case "error":
           if (event.error.message.includes("stale") && !isReconnectingRef.current) {
-            loggerRef.current?.log("event:stale-reconnect");
-            attemptReconnect();
+            // Cooldown check for stale-triggered reconnects too
+            const sinceLastReconnect = Date.now() - reconnectCompletedAt.current;
+            if (sinceLastReconnect < RECONNECT_COOLDOWN_MS && reconnectCompletedAt.current > 0) {
+              loggerRef.current?.log("reconnect:stale-cooldown-active", {
+                sinceLastMs: sinceLastReconnect,
+              });
+              setError(event.error.message);
+              setStatus("error");
+            } else {
+              loggerRef.current?.log("event:stale-reconnect");
+              attemptReconnect();
+            }
           } else {
             loggerRef.current?.log("event:error", { message: event.error.message });
             setError(event.error.message);
@@ -1304,6 +1433,14 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setTimeout(() => {
         if (!client.isHealthy && !isReconnectingRef.current && statusRef.current === "connected") {
+          // Don't trigger reconnect if we just completed one
+          const sinceLastReconnect = Date.now() - reconnectCompletedAt.current;
+          if (sinceLastReconnect < RECONNECT_COOLDOWN_MS && reconnectCompletedAt.current > 0) {
+            loggerRef.current?.log("health:tab-visible-cooldown", {
+              sinceLastMs: sinceLastReconnect,
+            });
+            return;
+          }
           loggerRef.current?.log("health:tab-visible-unhealthy");
           attemptReconnect();
         }
@@ -1343,6 +1480,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       lastTurnCompleteAt.current = 0;
       hadUserInputSinceLastTurn.current = false;
       lastToolCallResolvedAt.current = 0;
+      hadAudioInCurrentTurn.current = false;
+      consecutiveEmptyTurns.current = 0;
 
       const audio = new AudioEngine();
       await audio.init();
@@ -1481,6 +1620,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     isReconnectingRef.current = false;
     goAwayReconnectRef.current = false;
     turnCompleteRef.current = false;
+    hadAudioInCurrentTurn.current = false;
+    consecutiveEmptyTurns.current = 0;
+    reconnectCompletedAt.current = 0;
     pendingContextQueue.current = [];
     lastTurnCompleteAt.current = 0;
     hadUserInputSinceLastTurn.current = false;

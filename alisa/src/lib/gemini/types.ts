@@ -67,6 +67,15 @@ export interface SetupMessage {
     systemInstruction?: { parts: { text: string }[] };
     tools?: Tool[];
     sessionResumption?: { handle?: string } | Record<string, never>;
+    realtimeInputConfig?: {
+      automaticActivityDetection?: {
+        disabled?: boolean;
+        startOfSpeechSensitivity?: string;
+        endOfSpeechSensitivity?: string;
+        prefixPaddingMs?: number;
+        silenceDurationMs?: number;
+      };
+    };
     // NOTE: contextWindowCompression intentionally removed.
     // It causes INVALID_ARGUMENT errors and premature audio cutoffs
     // with native audio models (gemini-2.5-flash-native-audio-preview).
@@ -133,6 +142,13 @@ export interface ServerContent {
     }[];
   };
   turnComplete?: boolean;
+  /**
+   * Signals that the model has finished generating content for this turn.
+   * Fires BEFORE turnComplete. Useful for distinguishing real completions
+   * from empty/ghost turns — if generationComplete fires but no audio
+   * was received, the model generated an empty response server-side.
+   */
+  generationComplete?: boolean;
   interrupted?: boolean;
 }
 
@@ -168,6 +184,7 @@ export type GeminiLiveEvent =
   | { type: "text"; text: string }
   | { type: "interrupted" }
   | { type: "turn_complete" }
+  | { type: "generation_complete" }
   | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
   | { type: "tool_call_cancelled"; ids: string[] }
   | { type: "error"; error: Error }

@@ -14,6 +14,8 @@
 //   - Tool response size safety net: truncates oversized payloads to prevent
 //     FUNCTION_PAYLOAD_TOO_LARGE errors from the Live API
 //   - Structured session logging via SessionLogger
+//   - VAD tuning: configures end-of-speech sensitivity and silence duration
+//     to reduce false turn endings from background noise
 
 import type {
   GeminiLiveConfig,
@@ -29,6 +31,8 @@ import {
   WS_HEALTH_INTERVAL_MS,
   WS_STALE_TIMEOUT_MS,
   MAX_TOOL_RESPONSE_CHARS,
+  VAD_END_SENSITIVITY,
+  VAD_SILENCE_DURATION_MS,
 } from "@/lib/constants";
 import type { SessionLogger } from "@/lib/session/logger";
 
@@ -92,6 +96,17 @@ export class GeminiLiveClient {
     if (this._lastMessageAt === 0) return true;
     const elapsed = Date.now() - this._lastMessageAt;
     return elapsed < WS_STALE_TIMEOUT_MS;
+  }
+
+  /**
+   * Reset the last-message timestamp to now.
+   * Called after a successful reconnect to prevent immediate stale detection.
+   * Without this, silent resumption (no greeting sent) leaves _lastMessageAt
+   * at the setup-complete time, and the health checker flags it as stale
+   * within seconds if no user audio triggers a response.
+   */
+  resetLastMessageTime() {
+    this._lastMessageAt = Date.now();
   }
 
   // --- Event system ---
@@ -324,11 +339,25 @@ export class GeminiLiveClient {
       setup.setup.tools = this.config.tools;
     }
 
+    // VAD tuning: reduce false end-of-speech detections from background noise.
+    // LOW end-of-speech sensitivity = requires longer silence before the server
+    // considers speech to have ended. Higher silenceDurationMs = waits longer
+    // after last speech frame. Both reduce ghost turns where the VAD prematurely
+    // ends a turn from ambient noise or brief pauses.
+    setup.setup.realtimeInputConfig = {
+      automaticActivityDetection: {
+        endOfSpeechSensitivity: VAD_END_SENSITIVITY,
+        silenceDurationMs: VAD_SILENCE_DURATION_MS,
+      },
+    };
+
     this.logger?.log("ws:setup-sent", {
       model: this.config.model,
       voice: this.config.voice,
       hasResumption: !!resumptionHandle,
       toolCount: this.config.tools?.length ?? 0,
+      vadEndSensitivity: VAD_END_SENSITIVITY,
+      vadSilenceDurationMs: VAD_SILENCE_DURATION_MS,
     });
 
     this.send(setup);
@@ -450,6 +479,14 @@ export class GeminiLiveClient {
         this.logger?.log("ai:turn-complete");
         this.emit({ type: "turn_complete" });
       }
+
+      // generationComplete fires BEFORE turnComplete when the model finishes
+      // generating content. Useful for detecting empty turns: if generationComplete
+      // fires but no audio was emitted, the model generated an empty response.
+      if (sc.generationComplete) {
+        this.logger?.log("ai:generation-complete");
+        this.emit({ type: "generation_complete" });
+      }
     }
   }
 
@@ -538,6 +575,10 @@ export class GeminiLiveClient {
    * The two-step approach injects context and immediately releases the turn,
    * so voice interaction continues uninterrupted. The model may occasionally
    * acknowledge the context briefly, but won't crash or block.
+   *
+   * NOTE: This can trigger empty model responses (turn_complete with no audio).
+   * The ghost turn detection in useLiveSession handles this by tracking
+   * hadAudioInCurrentTurn and skipping context flushes on empty turns.
    */
   sendContextUpdate(text: string) {
     this.logger?.log("send:context", { preview: text.slice(0, 80) });

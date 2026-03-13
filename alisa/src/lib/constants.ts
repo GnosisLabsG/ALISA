@@ -97,3 +97,24 @@ export const CAMERA_FPS = 1; // Gemini processes at 1 FPS — don't send more
 export const CAMERA_FRAME_WIDTH = 640; // Downscale to this width (maintains aspect ratio)
 export const CAMERA_JPEG_QUALITY = 0.7; // JPEG quality (0-1) — 0.7 ≈ 30-50KB per frame
 export const CAMERA_FACING_MODE = "environment"; // "environment" = back camera, "user" = front
+
+// Ghost turn loop prevention
+// After this many consecutive turn_complete events with zero audio,
+// stop flushing context to break the feedback loop.
+// The sendContextUpdate two-step (turnComplete:false → turnComplete:true) can
+// trigger empty model responses, each emitting turn_complete. Without this guard,
+// each empty turn_complete flushes queued context → triggers another empty turn.
+export const MAX_CONSECUTIVE_EMPTY_TURNS = 2;
+
+// Reconnect cooldown — minimum time (ms) after a successful reconnect
+// before the health checker is allowed to trigger another one.
+// Prevents the stale→reconnect→stale rapid cycle that occurs when
+// silent resumption succeeds but no messages flow for WS_STALE_TIMEOUT_MS.
+export const RECONNECT_COOLDOWN_MS = 8000;
+
+// VAD tuning — reduce false end-of-speech detections from background noise.
+// LOW sensitivity = requires longer silence / more confident speech-end signal.
+// Higher silenceDurationMs = waits longer after speech stops before ending the turn.
+// These reduce ghost turns caused by the server's VAD prematurely ending turns.
+export const VAD_END_SENSITIVITY = "END_SENSITIVITY_LOW";
+export const VAD_SILENCE_DURATION_MS = 300;
