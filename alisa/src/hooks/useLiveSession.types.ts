@@ -69,6 +69,10 @@ export interface LiveSessionState {
   whiteboardShowRequested: boolean;
   /** Session logger instance — null before session starts */
   logger: SessionLogger | null;
+  /** Whether the live camera is currently streaming frames to Gemini */
+  cameraActive: boolean;
+  /** The raw MediaStream from the camera — feed to a <video> element for preview */
+  cameraStream: MediaStream | null;
 }
 
 export interface LiveSessionActions {
@@ -88,6 +92,12 @@ export interface LiveSessionActions {
   notifyWhiteboardState: (open: boolean) => void;
   updateWhiteboardInput: (itemId: string, inputId: string, value: string) => void;
   editWhiteboardContent: (itemId: string, newContent: string) => void;
+  /** Start live camera — streams JPEG frames to Gemini at 1 FPS */
+  startCamera: (facingMode?: "environment" | "user") => Promise<void>;
+  /** Stop live camera and release the stream */
+  stopCamera: () => void;
+  /** Toggle camera on/off */
+  toggleCamera: (facingMode?: "environment" | "user") => Promise<void>;
 }
 
 export type UseLiveSessionReturn = LiveSessionState & LiveSessionActions;

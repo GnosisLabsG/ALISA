@@ -13,7 +13,13 @@ import {
   type DocumentItem,
   type StartButtonState,
 } from "@/components/landing";
-import { VoiceOrb, WhiteboardModal, DraggableOrb, DebugPanel } from "@/components/session";
+import {
+  VoiceOrb,
+  WhiteboardModal,
+  DraggableOrb,
+  DebugPanel,
+  CameraPreview,
+} from "@/components/session";
 import {
   X,
   Loader2,
@@ -23,6 +29,8 @@ import {
   PhoneOff,
   PanelRightOpen,
   PanelRightClose,
+  Camera,
+  CameraOff,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { SessionData } from "@/lib/session/store";
@@ -488,6 +496,24 @@ export default function Page() {
                   <PanelRightOpen className="h-5 w-5" />
                 )}
               </button>
+
+              {/* Camera toggle button */}
+              <button
+                onClick={() => session.toggleCamera()}
+                className={cn(
+                  "flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full border transition-all",
+                  session.cameraActive
+                    ? "border-violet-300 bg-violet-50 text-violet-600"
+                    : "border-white/40 bg-white/20 text-zinc-600 backdrop-blur-sm hover:bg-white/40"
+                )}
+                title={session.cameraActive ? "Turn off camera" : "Turn on camera"}
+              >
+                {session.cameraActive ? (
+                  <CameraOff className="h-5 w-5" />
+                ) : (
+                  <Camera className="h-5 w-5" />
+                )}
+              </button>
             </div>
 
             <InlineUploadButton
@@ -558,6 +584,17 @@ export default function Page() {
           uploadDisabled={isUploadBusy}
           onFileSelected={handleSessionFile}
           onDismissUpload={session.dismissUploadUI}
+          cameraActive={session.cameraActive}
+          onToggleCamera={() => session.toggleCamera()}
+        />
+      )}
+
+      {/* ====== CAMERA PREVIEW PIP ====== */}
+      {connected && session.cameraActive && (
+        <CameraPreview
+          stream={session.cameraStream}
+          position={wbOpen ? "top-left" : "top-right"}
+          onClose={() => session.stopCamera()}
         />
       )}
 

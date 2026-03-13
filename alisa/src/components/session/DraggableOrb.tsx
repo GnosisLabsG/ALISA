@@ -8,7 +8,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PhoneOff, Upload, X } from "lucide-react";
+import { PhoneOff, Upload, X, Camera, CameraOff } from "lucide-react";
 import { VoiceOrb } from "./VoiceOrb";
 import { cn } from "@/lib/utils";
 import type { AISpeakingState } from "@/hooks/useLiveSession.types";
@@ -22,6 +22,10 @@ interface DraggableOrbProps {
   uploadDisabled?: boolean;
   onFileSelected?: (file: File) => void;
   onDismissUpload?: () => void;
+  /** Whether the live camera is currently active */
+  cameraActive?: boolean;
+  /** Toggle camera on/off */
+  onToggleCamera?: () => void;
 }
 
 // Radial placement: angle in degrees, distance from center
@@ -62,6 +66,8 @@ export function DraggableOrb({
   uploadDisabled,
   onFileSelected,
   onDismissUpload,
+  cameraActive,
+  onToggleCamera,
 }: DraggableOrbProps) {
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -155,8 +161,14 @@ export function DraggableOrb({
   // Build radial actions dynamically
   const actions: RadialAction[] = [];
 
-  // Distribute evenly upward (arc from 200° to 340° — above and to sides)
-  const baseActions = [
+  const baseActions: {
+    key: string;
+    icon: React.ReactNode;
+    className: string;
+    title: string;
+    onClick?: () => void;
+    isUpload?: boolean;
+  }[] = [
     {
       key: "close-wb",
       icon: <X className="h-4 w-4" />,
@@ -172,6 +184,24 @@ export function DraggableOrb({
       onClick: withClose(onEnd),
     },
   ];
+
+  // Camera toggle button
+  if (onToggleCamera) {
+    baseActions.push({
+      key: "camera",
+      icon: cameraActive ? <CameraOff className="h-4 w-4" /> : <Camera className="h-4 w-4" />,
+      className: cn(
+        cameraActive
+          ? "bg-violet-500 text-white hover:bg-violet-600"
+          : "border border-white/40 bg-white/70 text-zinc-600 hover:bg-white/90 backdrop-blur-sm"
+      ),
+      title: cameraActive ? "Turn off camera" : "Turn on camera",
+      onClick: () => {
+        onToggleCamera();
+        setMenuOpen(false);
+      },
+    });
+  }
 
   if (showUploadButton) {
     baseActions.push({

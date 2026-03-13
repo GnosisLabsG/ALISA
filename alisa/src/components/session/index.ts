@@ -8,3 +8,4 @@ export { Whiteboard } from "./whiteboard";
 export { WhiteboardModal } from "./WhiteboardModal";
 export { DraggableOrb } from "./DraggableOrb";
 export { DebugPanel } from "./DebugPanel";
+export { CameraPreview } from "./CameraPreview";

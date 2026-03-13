@@ -12,6 +12,7 @@ import {
   SessionHeader,
   SessionOverlay,
   Whiteboard,
+  CameraPreview,
 } from "@/components/session";
 import {
   X,
@@ -171,6 +172,15 @@ export default function SessionPage() {
         />
       )}
 
+      {/* Camera preview pip */}
+      {isConnected && session.cameraActive && (
+        <CameraPreview
+          stream={session.cameraStream}
+          position={whiteboardVisible ? "top-left" : "top-right"}
+          onClose={() => session.stopCamera()}
+        />
+      )}
+
       {/* Main content area */}
       <div className="relative flex flex-1 overflow-hidden">
         {/* Voice area */}
@@ -191,6 +201,8 @@ export default function SessionPage() {
               onEnd={handleEnd}
               whiteboardVisible={whiteboardVisible}
               onToggleWhiteboard={handleToggleWhiteboard}
+              cameraActive={session.cameraActive}
+              onToggleCamera={() => session.toggleCamera()}
             />
 
             {/* Inline upload button */}

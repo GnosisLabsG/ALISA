@@ -25,6 +25,8 @@
 //     with a handle — prevents 1007 INVALID_ARGUMENT crashes
 //   - Robust reconnect state: isReconnectingRef always resets on failure
 //     and re-triggers the next retry attempt
+//   - Live camera: streams JPEG frames at 1 FPS via CameraEngine,
+//     paused during reconnection and torn down on session end
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -36,6 +38,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { GeminiLiveClient } from "@/lib/gemini";
 import type { GeminiLiveEvent, Tool } from "@/lib/gemini";
 import { AudioEngine, VolumeMonitor } from "@/lib/audio";
+import { CameraEngine } from "@/lib/camera";
 import { SessionLogger } from "@/lib/session/logger";
 import type { SessionData } from "@/lib/session/store";
 import type {
@@ -172,10 +175,15 @@ export function useLiveSession(): UseLiveSessionReturn {
   const [whiteboardHideRequested, setWhiteboardHideRequested] = useState(false);
   const [whiteboardShowRequested, setWhiteboardShowRequested] = useState(false);
 
+  // Camera state
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+
   // --- Refs ---
   const clientRef = useRef<GeminiLiveClient | null>(null);
   const audioRef = useRef<AudioEngine | null>(null);
   const volumeRef = useRef<VolumeMonitor | null>(null);
+  const cameraRef = useRef<CameraEngine | null>(null);
   const sessionIdRef = useRef<string>("");
   const namespaceRef = useRef<string>("");
   const statusRef = useRef<LiveSessionState["status"]>("idle");
@@ -205,8 +213,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       loggerRef.current?.log("ai:state", { from: aiStateRef.current, to: next });
 
       // Echo suppression: activate when AI speaks, deactivate when idle.
-      // This filters out low-energy mic frames (speaker echo) while still
-      // allowing the user to interrupt by speaking at normal volume.
       const audio = audioRef.current;
       if (audio) {
         if (next === "speaking") {
@@ -214,7 +220,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         } else if (next === "idle") {
           audio.setEchoSuppression(false);
         }
-        // "thinking" state: keep whatever was already set
       }
 
       aiStateRef.current = next;
@@ -268,6 +273,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       clientRef.current?.disconnect();
       audioRef.current?.destroy();
       volumeRef.current?.stop();
+      cameraRef.current?.stop();
       if (uploadDismissTimerRef.current)
         clearTimeout(uploadDismissTimerRef.current);
       if (contextDebounceTimer.current)
@@ -452,8 +458,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         const data = await res.json();
 
         if (data.chunks?.length) {
-          // Budget-fill: include chunks until we approach the response limit
-          const budget = MAX_TOOL_RESPONSE_CHARS - 200; // reserve space for wrapper fields
+          const budget = MAX_TOOL_RESPONSE_CHARS - 200;
           const included: string[] = [];
           let used = 0;
 
@@ -825,15 +830,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // -----------------------------------------------
   // Shared mic teardown + reattach helper
-  //
-  // Used by both attemptReconnect and handleGoAwayReconnect
-  // to cleanly stop the mic before disconnecting the old client,
-  // and restart it pointing at the new client after connecting.
-  //
-  // FIX for Bug 1: Without this, the AudioWorklet keeps firing
-  // frames into the dead client's sendAudio() during reconnect,
-  // causing a flood of send:failed events and potential data
-  // leaking into the new socket before setup completes.
   // -----------------------------------------------
 
   const teardownMicAndAudio = useCallback(() => {
@@ -872,6 +868,32 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, [setMicLevelThrottled]);
 
   // -----------------------------------------------
+  // Camera teardown + reattach helpers
+  // -----------------------------------------------
+
+  const teardownCamera = useCallback(() => {
+    const cam = cameraRef.current;
+    if (cam && cam.active) {
+      loggerRef.current?.log("camera:teardown-for-reconnect");
+      cam.pause();
+    }
+  }, []);
+
+  const reattachCamera = useCallback((newClient: GeminiLiveClient) => {
+    const cam = cameraRef.current;
+    if (!cam || !cam.active) return;
+
+    // Repoint the frame callback to the new client
+    // Since CameraEngine doesn't support swapping callbacks mid-stream,
+    // we stop and restart it with the new callback.
+    // But we can just resume if it was paused — the callback closure
+    // in startCamera already references clientRef which is updated.
+    // So simply resume.
+    cam.resume();
+    loggerRef.current?.log("camera:reattached");
+  }, []);
+
+  // -----------------------------------------------
   // GoAway reconnect
   // -----------------------------------------------
 
@@ -894,8 +916,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     });
 
     try {
-      // FIX Bug 1: Stop mic BEFORE disconnecting old client
+      // Stop mic and camera BEFORE disconnecting old client
       teardownMicAndAudio();
+      teardownCamera();
       client.disconnect();
 
       const newClient = new GeminiLiveClient({
@@ -913,15 +936,12 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       await newClient.connect(handle || undefined);
 
-      // FIX Bug 2: Silent resumption — don't send anything after
-      // reconnecting with a handle. The session state is preserved
-      // server-side. Sending a context update here was causing 1007.
-
       // Wait briefly for any server-initiated content
       await audioRef.current?.waitForIdle(5000);
 
-      // Reattach mic to new client
+      // Reattach mic and camera to new client
       await reattachMic(newClient);
+      reattachCamera(newClient);
 
       loggerRef.current?.log("reconnect:go-away-success");
     } catch (err) {
@@ -932,7 +952,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     } finally {
       goAwayReconnectRef.current = false;
     }
-  }, [teardownMicAndAudio, reattachMic]);
+  }, [teardownMicAndAudio, teardownCamera, reattachMic, reattachCamera]);
 
   // -----------------------------------------------
   // Auto-reconnect
@@ -972,10 +992,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     setStatus("reconnecting");
     setError(null);
 
-    // FIX Bug 1: Stop mic IMMEDIATELY when disconnect is detected,
-    // BEFORE the backoff delay. This prevents the AudioWorklet from
-    // firing frames into a dead WebSocket during the wait.
+    // Stop mic and camera IMMEDIATELY when disconnect is detected
     teardownMicAndAudio();
+    teardownCamera();
 
     await new Promise((r) => setTimeout(r, delay));
     if (statusRef.current === "ended" || !isReconnectingRef.current) return;
@@ -998,19 +1017,8 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       await newClient.connect(handle || undefined);
 
-      // FIX Bug 2: Use different strategies based on whether we have
-      // a resumption handle.
-      //
-      // WITH handle: Session state is preserved server-side. Don't send
-      // a context update — the fabricated user+model turn pair was
-      // causing 1007 INVALID_ARGUMENT crashes. Instead, just let the
-      // user speak naturally. The session continues seamlessly.
-      //
-      // WITHOUT handle: Fresh session — greet to re-establish context.
       if (handle) {
         loggerRef.current?.log("reconnect:silent-resumption");
-        // Don't send anything — session context is preserved.
-        // Wait briefly for the server to settle.
         await new Promise((r) => setTimeout(r, 500));
       } else {
         loggerRef.current?.log("reconnect:fresh-greet");
@@ -1020,17 +1028,15 @@ export function useLiveSession(): UseLiveSessionReturn {
         await waitForTurnComplete(newClient, 15000);
       }
 
-      // Reattach mic to new client
+      // Reattach mic and camera to new client
       await reattachMic(newClient);
+      reattachCamera(newClient);
 
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
 
       loggerRef.current?.log("reconnect:success", { attempt: attempt + 1, hadHandle: !!handle });
     } catch (err) {
-      // FIX Bug 3: Always reset isReconnectingRef on failure so
-      // subsequent disconnect events can trigger the next retry
-      // instead of seeing alreadyReconnecting=true forever.
       isReconnectingRef.current = false;
 
       loggerRef.current?.log("reconnect:failed", {
@@ -1042,8 +1048,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         err
       );
 
-      // FIX Bug 3 continued: If we still have attempts left,
-      // schedule the next retry automatically.
       if (reconnectAttemptRef.current < MAX_RECONNECT_ATTEMPTS) {
         loggerRef.current?.log("reconnect:scheduling-next", {
           nextAttempt: reconnectAttemptRef.current + 1,
@@ -1057,7 +1061,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         setError("Connection lost after multiple retries. Please click Try Again.");
       }
     }
-  }, [teardownMicAndAudio, reattachMic]);
+  }, [teardownMicAndAudio, teardownCamera, reattachMic, reattachCamera]);
 
   // -----------------------------------------------
   // Event handler
@@ -1393,6 +1397,13 @@ export function useLiveSession(): UseLiveSessionReturn {
     volumeRef.current?.stop();
     audioRef.current?.destroy();
     clientRef.current?.disconnect();
+
+    // Stop camera
+    cameraRef.current?.stop();
+    cameraRef.current = null;
+    setCameraActive(false);
+    setCameraStream(null);
+
     volumeRef.current = null;
     audioRef.current = null;
     clientRef.current = null;
@@ -1417,9 +1428,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         console.warn("[useLiveSession] Cleanup failed:", err)
       );
     }
-
-    // NOTE: logger is intentionally NOT cleared here so the debug panel
-    // can still display the full timeline after session ends.
   }, [setAiStateDeduped]);
 
   const sendText = useCallback((text: string) => {
@@ -1529,6 +1537,92 @@ export function useLiveSession(): UseLiveSessionReturn {
     []
   );
 
+  // -----------------------------------------------
+  // Live camera — start / stop / toggle
+  // -----------------------------------------------
+
+  const startCamera = useCallback(
+    async (facingMode?: "environment" | "user") => {
+      const client = clientRef.current;
+      if (!client || statusRef.current !== "connected") {
+        console.warn("[useLiveSession] Cannot start camera — not connected");
+        return;
+      }
+
+      // Already active
+      if (cameraRef.current?.active) return;
+
+      loggerRef.current?.log("camera:starting", { facingMode });
+
+      try {
+        const cam = new CameraEngine();
+        cameraRef.current = cam;
+
+        const stream = await cam.start((base64Jpeg) => {
+          // Send each frame to Gemini via the current client ref
+          clientRef.current?.sendVideoFrame(base64Jpeg);
+        }, facingMode);
+
+        setCameraActive(true);
+        setCameraStream(stream);
+
+        loggerRef.current?.log("camera:started");
+
+        // Notify AI that the camera is now active
+        queueContextMessage(
+          "[CAMERA_STATE: ON] The student has turned on their live camera. " +
+            "You can now see what they are showing you in real-time. " +
+            "Acknowledge that you can see their camera feed and describe what you see if relevant."
+        );
+      } catch (err) {
+        loggerRef.current?.log("camera:start-failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        console.error("[useLiveSession] Camera start failed:", err);
+
+        // Clean up partial state
+        cameraRef.current?.stop();
+        cameraRef.current = null;
+        setCameraActive(false);
+        setCameraStream(null);
+      }
+    },
+    [queueContextMessage]
+  );
+
+  const stopCamera = useCallback(() => {
+    const cam = cameraRef.current;
+    if (!cam || !cam.active) return;
+
+    loggerRef.current?.log("camera:stopping");
+
+    cam.stop();
+    cameraRef.current = null;
+    setCameraActive(false);
+    setCameraStream(null);
+
+    loggerRef.current?.log("camera:stopped");
+
+    // Notify AI that the camera has been turned off
+    if (statusRef.current === "connected") {
+      queueContextMessage(
+        "[CAMERA_STATE: OFF] The student has turned off their live camera. " +
+          "You can no longer see what they were showing you."
+      );
+    }
+  }, [queueContextMessage]);
+
+  const toggleCamera = useCallback(
+    async (facingMode?: "environment" | "user") => {
+      if (cameraRef.current?.active) {
+        stopCamera();
+      } else {
+        await startCamera(facingMode);
+      }
+    },
+    [startCamera, stopCamera]
+  );
+
   // --- Mid-session document upload ---
   const uploadDocument = useCallback(async (file: File) => {
     hideUploadButtonRef.current();
@@ -1623,6 +1717,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     whiteboardHideRequested,
     whiteboardShowRequested,
     logger: loggerRef.current,
+    cameraActive,
+    cameraStream,
     startSession,
     connectWithData,
     endSession,
@@ -1639,6 +1735,9 @@ export function useLiveSession(): UseLiveSessionReturn {
     clearUploadStatus,
     updateWhiteboardInput,
     editWhiteboardContent,
+    startCamera,
+    stopCamera,
+    toggleCamera,
   };
 }
 

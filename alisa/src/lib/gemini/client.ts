@@ -474,6 +474,31 @@ export class GeminiLiveClient {
     this.send(msg);
   }
 
+  /**
+   * Send a video frame to Gemini Live API.
+   * Frames should be base64-encoded JPEG at ~1 FPS.
+   *
+   * Video frames are gated during tool calls (same as audio)
+   * to prevent 1008 policy violations.
+   */
+  sendVideoFrame(base64Jpeg: string) {
+    if (this.toolCallPending) {
+      return;
+    }
+
+    const msg: RealtimeInputMessage = {
+      realtimeInput: {
+        mediaChunks: [
+          {
+            mimeType: "image/jpeg",
+            data: base64Jpeg,
+          },
+        ],
+      },
+    };
+    this.send(msg);
+  }
+
   sendText(text: string, role: "user" | "model" = "user", turnComplete = true) {
     this.logger?.log("send:text", { role, preview: text.slice(0, 80) });
 

@@ -67,3 +67,10 @@ export const MAX_SEARCH_CHUNK_CHARS = 1_800;
 export const MAX_WHITEBOARD_SERIALIZED_CHARS = 8_000;
 export const MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS = 1_500;
 export const MAX_SYSTEM_INSTRUCTION_CONTEXT_CHARS = 15_000;
+
+
+// Camera config
+export const CAMERA_FPS = 1; // Gemini processes at 1 FPS — don't send more
+export const CAMERA_FRAME_WIDTH = 640; // Downscale to this width (maintains aspect ratio)
+export const CAMERA_JPEG_QUALITY = 0.7; // JPEG quality (0-1) — 0.7 ≈ 30-50KB per frame
+export const CAMERA_FACING_MODE = "environment"; // "environment" = back camera, "user" = front
