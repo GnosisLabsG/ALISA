@@ -31,6 +31,13 @@ export interface Tool {
   googleSearch?: Record<string, never>;
 }
 
+// --- Blob type used across messages ---
+
+export interface Blob {
+  mimeType: string;
+  data: string; // base64
+}
+
 // --- Client → Server Messages ---
 
 export interface SetupMessage {
@@ -68,12 +75,28 @@ export interface ClientContentMessage {
   };
 }
 
+/**
+ * Realtime input message for streaming audio, video, and text.
+ *
+ * Uses the new typed fields (`audio`, `video`, `text`) instead of
+ * the deprecated `mediaChunks` array. The typed fields give the server
+ * explicit modality information and are the recommended approach as of
+ * v1beta (March 2026).
+ *
+ * Only ONE of the media fields should be set per message.
+ */
 export interface RealtimeInputMessage {
   realtimeInput: {
-    mediaChunks: {
-      mimeType: string;
-      data: string; // base64
-    }[];
+    /** @deprecated Use `audio`, `video`, or `text` instead. */
+    mediaChunks?: Blob[];
+    /** Typed audio input stream */
+    audio?: Blob;
+    /** Typed video input stream (JPEG frames) */
+    video?: Blob;
+    /** Typed text input stream */
+    text?: string;
+    /** Signals end of audio stream (e.g. mic turned off) */
+    audioStreamEnd?: boolean;
   };
 }
 

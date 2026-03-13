@@ -3,7 +3,7 @@
 // Gemini
 export const GEMINI_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025";
 export const GEMINI_DEFAULT_VOICE = "Puck";
-export const GEMINI_API_VERSION = "v1alpha";
+export const GEMINI_API_VERSION = "v1beta";
 
 // Audio config — mic capture
 export const MIC_SAMPLE_RATE = 16000;
@@ -67,7 +67,6 @@ export const MAX_SEARCH_CHUNK_CHARS = 1_800;
 export const MAX_WHITEBOARD_SERIALIZED_CHARS = 8_000;
 export const MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS = 1_500;
 export const MAX_SYSTEM_INSTRUCTION_CONTEXT_CHARS = 15_000;
-
 
 // Camera config
 export const CAMERA_FPS = 1; // Gemini processes at 1 FPS — don't send more

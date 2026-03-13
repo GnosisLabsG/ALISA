@@ -455,6 +455,12 @@ export class GeminiLiveClient {
 
   // --- Outgoing messages ---
 
+  /**
+   * Send an audio chunk to Gemini Live API.
+   *
+   * Uses the typed `audio` field (not deprecated `mediaChunks`).
+   * Audio is gated during tool calls to prevent 1008 policy violations.
+   */
   sendAudio(base64Data: string) {
     if (this.toolCallPending) {
       this._audioDropCount++;
@@ -463,12 +469,10 @@ export class GeminiLiveClient {
 
     const msg: RealtimeInputMessage = {
       realtimeInput: {
-        mediaChunks: [
-          {
-            mimeType: "audio/pcm;rate=16000",
-            data: base64Data,
-          },
-        ],
+        audio: {
+          mimeType: "audio/pcm;rate=16000",
+          data: base64Data,
+        },
       },
     };
     this.send(msg);
@@ -478,8 +482,8 @@ export class GeminiLiveClient {
    * Send a video frame to Gemini Live API.
    * Frames should be base64-encoded JPEG at ~1 FPS.
    *
-   * Video frames are gated during tool calls (same as audio)
-   * to prevent 1008 policy violations.
+   * Uses the typed `video` field (not deprecated `mediaChunks`).
+   * Video is gated during tool calls to prevent 1008 policy violations.
    */
   sendVideoFrame(base64Jpeg: string) {
     if (this.toolCallPending) {
@@ -488,12 +492,10 @@ export class GeminiLiveClient {
 
     const msg: RealtimeInputMessage = {
       realtimeInput: {
-        mediaChunks: [
-          {
-            mimeType: "image/jpeg",
-            data: base64Jpeg,
-          },
-        ],
+        video: {
+          mimeType: "image/jpeg",
+          data: base64Jpeg,
+        },
       },
     };
     this.send(msg);
