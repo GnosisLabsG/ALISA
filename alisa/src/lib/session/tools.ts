@@ -7,7 +7,7 @@
 // The `scheduling` field in the tool response controls what happens
 // when the result arrives:
 //   - "SILENT": absorb silently (whiteboard writes, UI toggles)
-//   - "WHEN_IDLE": process after current speech (camera UI)
+//   - "WHEN_IDLE": process after current speech (attachment UI)
 //   - "INTERRUPT": stop and process immediately (not used here)
 //
 // Blocking tools (no behavior field) pause the conversation until
@@ -286,58 +286,53 @@ export const SESSION_TOOLS: Tool[] = [
           required: ["itemId", "targetText", "style"],
         },
       },
+
+      // -----------------------------------------------
+      // Unified attachment UI (documents + images)
+      // Replaces the old show_upload_ui + show_camera_ui
+      // -----------------------------------------------
       {
-        name: "show_upload_ui",
+        name: "show_attachment_ui",
         behavior: "NON_BLOCKING",
         description:
-          "Show the document upload button to the student. There is NO upload button " +
-          "visible by default — this is the ONLY way for the student to upload files. " +
-          "Call this when the student mentions wanting to share, upload, or give you a " +
-          "document, PDF, textbook, notes, or other learning material.",
+          "Show the attachment button so the student can share files with you. " +
+          "There is NO attachment button visible by default — this is the ONLY way " +
+          "for the student to upload files mid-session.\n\n" +
+          "The attachment button accepts BOTH documents and images:\n" +
+          "- Documents (PDF, DOCX, TXT, MD) — indexed into the knowledge base for search\n" +
+          "- Images (JPEG, PNG, WEBP, GIF) — sent directly to you for visual analysis\n\n" +
+          "Call this when the student mentions wanting to share, upload, show, or give you " +
+          "any kind of file — whether it's a document, photo, screenshot, handwritten notes, " +
+          "textbook page, or other material.\n\n" +
+          "Examples of when to call this:\n" +
+          "- 'I have a PDF of my notes'\n" +
+          "- 'Let me show you a picture of this problem'\n" +
+          "- 'I want to upload my textbook'\n" +
+          "- 'Can I share a screenshot?'\n" +
+          "- 'I took a photo of the equation'",
         parameters: {
           type: "OBJECT",
           properties: {
             message: {
               type: "STRING",
               description:
-                "A short, friendly message shown next to the upload button",
+                "A short, friendly message shown next to the attachment button. " +
+                "Tailor it to what the student wants to share.",
             },
           },
           required: ["message"],
         },
       },
       {
-        name: "hide_upload_ui",
+        name: "hide_attachment_ui",
         behavior: "NON_BLOCKING",
         description:
-          "Hide/dismiss the document upload button from the screen. " +
-          "Use this when the student changes their mind about uploading.",
+          "Hide/dismiss the attachment button from the screen. " +
+          "Use this when the student changes their mind about sharing a file.",
         parameters: {
           type: "OBJECT",
           properties: {},
           required: [],
-        },
-      },
-
-      // -----------------------------------------------
-      // NON_BLOCKING + WHEN_IDLE — show UI after AI finishes speaking
-      // -----------------------------------------------
-      {
-        name: "show_camera_ui",
-        behavior: "NON_BLOCKING",
-        description:
-          "Show the camera or image upload interface. Use when the student wants to " +
-          "take a photo of a problem, equation, handwritten notes, or a textbook page.",
-        parameters: {
-          type: "OBJECT",
-          properties: {
-            message: {
-              type: "STRING",
-              description:
-                "A friendly message to display alongside the camera/upload button",
-            },
-          },
-          required: ["message"],
         },
       },
     ],
@@ -360,12 +355,11 @@ export const NON_BLOCKING_TOOLS = new Set([
   "lock_inputs",
   "unlock_inputs",
   "highlight_whiteboard",
-  "show_upload_ui",
-  "hide_upload_ui",
-  "show_camera_ui",
+  "show_attachment_ui",
+  "hide_attachment_ui",
 ]);
 
 /** Tools that should use WHEN_IDLE scheduling instead of SILENT */
 export const WHEN_IDLE_TOOLS = new Set([
-  "show_camera_ui",
+  "show_attachment_ui",
 ]);

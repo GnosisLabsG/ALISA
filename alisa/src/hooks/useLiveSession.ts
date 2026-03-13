@@ -27,6 +27,8 @@
 //     and re-triggers the next retry attempt
 //   - Live camera: streams JPEG frames at 1 FPS via CameraEngine,
 //     paused during reconnection and torn down on session end
+//   - Unified attachments: single entry point for documents + images,
+//     auto-routed by file type
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -57,6 +59,9 @@ import {
   MAX_WHITEBOARD_SERIALIZED_CHARS,
   MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS,
   ECHO_SUPPRESSION_THRESHOLD,
+  ATTACHMENT_DOCUMENT_TYPES,
+  ATTACHMENT_IMAGE_TYPES,
+  MAX_IMAGE_SIZE_MB,
 } from "@/lib/constants";
 import { NON_BLOCKING_TOOLS, WHEN_IDLE_TOOLS } from "@/lib/session/tools";
 
@@ -153,6 +158,21 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 // -----------------------------------------------
+// File type detection helper
+// -----------------------------------------------
+
+function isImageFile(file: File): boolean {
+  return file.type in ATTACHMENT_IMAGE_TYPES || file.type.startsWith("image/");
+}
+
+function isDocumentFile(file: File): boolean {
+  if (file.type in ATTACHMENT_DOCUMENT_TYPES) return true;
+  // Fallback: check extension
+  const ext = file.name.split(".").pop()?.toLowerCase();
+  return !!ext && ["pdf", "docx", "txt", "md"].includes(ext);
+}
+
+// -----------------------------------------------
 // Hook
 // -----------------------------------------------
 
@@ -163,10 +183,8 @@ export function useLiveSession(): UseLiveSessionReturn {
   const [micLevel, setMicLevel] = useState(0);
   const [transcript, setTranscript] = useState<string[]>([]);
   const [whiteboard, setWhiteboard] = useState<WhiteboardItem[]>([]);
-  const [showUploadUI, setShowUploadUI] = useState(false);
-  const [uploadUIMessage, setUploadUIMessage] = useState("");
-  const [showCameraUI, setShowCameraUI] = useState(false);
-  const [cameraUIMessage, setCameraUIMessage] = useState("");
+  const [showAttachmentUI, setShowAttachmentUI] = useState(false);
+  const [attachmentUIMessage, setAttachmentUIMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [documentUploadStatus, setDocumentUploadStatus] =
     useState<DocumentUploadStatus>(null);
@@ -189,7 +207,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   const namespaceRef = useRef<string>("");
   const statusRef = useRef<LiveSessionState["status"]>("idle");
   const whiteboardRef = useRef<WhiteboardItem[]>([]);
-  const uploadDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const attachmentDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const whiteboardOpenRef = useRef(false);
 
   // Logger
@@ -238,10 +256,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     }
   }, []);
 
-  // Camera frame gating — skip sending frames while AI is speaking/thinking.
-  // The camera stream stays alive (preview works) but frames aren't forwarded
-  // to Gemini, preventing the model from interpreting continuous video input
-  // as ongoing user input which truncates/silences audio responses.
+  // Camera frame gating
   const cameraGatedRef = useRef(false);
 
   // Reconnection
@@ -291,8 +306,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       audioRef.current?.destroy();
       volumeRef.current?.stop();
       cameraRef.current?.stop();
-      if (uploadDismissTimerRef.current)
-        clearTimeout(uploadDismissTimerRef.current);
+      if (attachmentDismissTimerRef.current)
+        clearTimeout(attachmentDismissTimerRef.current);
       if (contextDebounceTimer.current)
         clearTimeout(contextDebounceTimer.current);
       if (postToolFlushTimer.current)
@@ -304,22 +319,22 @@ export function useLiveSession(): UseLiveSessionReturn {
     };
   }, []);
 
-  // --- Upload UI helpers ---
+  // --- Attachment UI helpers ---
 
-  const showUploadButtonRef = useRef((message: string) => {
-    if (uploadDismissTimerRef.current)
-      clearTimeout(uploadDismissTimerRef.current);
-    setShowUploadUI(true);
-    setUploadUIMessage(message);
+  const showAttachmentButtonRef = useRef((message: string) => {
+    if (attachmentDismissTimerRef.current)
+      clearTimeout(attachmentDismissTimerRef.current);
+    setShowAttachmentUI(true);
+    setAttachmentUIMessage(message);
   });
 
-  const hideUploadButtonRef = useRef(() => {
-    if (uploadDismissTimerRef.current) {
-      clearTimeout(uploadDismissTimerRef.current);
-      uploadDismissTimerRef.current = null;
+  const hideAttachmentButtonRef = useRef(() => {
+    if (attachmentDismissTimerRef.current) {
+      clearTimeout(attachmentDismissTimerRef.current);
+      attachmentDismissTimerRef.current = null;
     }
-    setShowUploadUI(false);
-    setUploadUIMessage("");
+    setShowAttachmentUI(false);
+    setAttachmentUIMessage("");
   });
 
   // -----------------------------------------------
@@ -409,9 +424,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       const toolStart = Date.now();
       const isNonBlocking = NON_BLOCKING_TOOLS.has(name);
 
-      // Only gate audio/video for blocking tools.
-      // NON_BLOCKING tools run asynchronously — the server doesn't
-      // enter the blocking state, so realtimeInput can continue flowing.
       if (!isNonBlocking) {
         client.markToolCallPending();
         setAiStateDeduped("thinking");
@@ -470,7 +482,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     name: string,
     args: Record<string, unknown>
   ): Promise<void> {
-    // Determine scheduling for NON_BLOCKING tools
     const scheduling: "SILENT" | "WHEN_IDLE" | undefined =
       WHEN_IDLE_TOOLS.has(name) ? "WHEN_IDLE"
         : NON_BLOCKING_TOOLS.has(name) ? "SILENT"
@@ -828,24 +839,46 @@ export function useLiveSession(): UseLiveSessionReturn {
         break;
       }
 
+      // -----------------------------------------------
+      // Unified attachment UI
+      // -----------------------------------------------
+      case "show_attachment_ui": {
+        showAttachmentButtonRef.current(
+          (args.message as string) || "Share a file or image"
+        );
+        client.sendToolResponse(id, name, { displayed: true }, scheduling);
+        break;
+      }
+
+      case "hide_attachment_ui": {
+        hideAttachmentButtonRef.current();
+        client.sendToolResponse(id, name, { dismissed: true }, scheduling);
+        break;
+      }
+
+      // -----------------------------------------------
+      // Legacy tool name support (graceful migration)
+      // In case the AI still calls old tool names during
+      // the first few turns before the new system instruction
+      // fully takes effect.
+      // -----------------------------------------------
       case "show_upload_ui": {
-        showUploadButtonRef.current(
-          (args.message as string) || "Upload a document"
+        showAttachmentButtonRef.current(
+          (args.message as string) || "Share a file or image"
         );
         client.sendToolResponse(id, name, { displayed: true }, scheduling);
         break;
       }
 
       case "hide_upload_ui": {
-        hideUploadButtonRef.current();
+        hideAttachmentButtonRef.current();
         client.sendToolResponse(id, name, { dismissed: true }, scheduling);
         break;
       }
 
       case "show_camera_ui": {
-        setShowCameraUI(true);
-        setCameraUIMessage(
-          (args.message as string) || "Take a photo or upload an image"
+        showAttachmentButtonRef.current(
+          (args.message as string) || "Share a photo or image"
         );
         client.sendToolResponse(id, name, { displayed: true }, scheduling);
         break;
@@ -866,18 +899,12 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   const teardownMicAndAudio = useCallback(() => {
     loggerRef.current?.log("audio:teardown-for-reconnect");
-
-    // Stop mic FIRST — prevents audio frames from leaking
     if (audioRef.current) {
       audioRef.current.stopMic();
       audioRef.current.flush();
     }
-
-    // Stop volume monitor (depends on mic source)
     volumeRef.current?.stop();
     volumeRef.current = null;
-
-    // Reset deferred idle flag
     turnCompleteRef.current = false;
   }, []);
 
@@ -914,13 +941,6 @@ export function useLiveSession(): UseLiveSessionReturn {
   const reattachCamera = useCallback((newClient: GeminiLiveClient) => {
     const cam = cameraRef.current;
     if (!cam || !cam.active) return;
-
-    // Repoint the frame callback to the new client
-    // Since CameraEngine doesn't support swapping callbacks mid-stream,
-    // we stop and restart it with the new callback.
-    // But we can just resume if it was paused — the callback closure
-    // in startCamera already references clientRef which is updated.
-    // So simply resume.
     cam.resume();
     loggerRef.current?.log("camera:reattached");
   }, []);
@@ -948,7 +968,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     });
 
     try {
-      // Stop mic and camera BEFORE disconnecting old client
       teardownMicAndAudio();
       teardownCamera();
       client.disconnect();
@@ -967,11 +986,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       clientRef.current = newClient;
 
       await newClient.connect(handle || undefined);
-
-      // Wait briefly for any server-initiated content
       await audioRef.current?.waitForIdle(5000);
 
-      // Reattach mic and camera to new client
       await reattachMic(newClient);
       reattachCamera(newClient);
 
@@ -1024,7 +1040,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     setStatus("reconnecting");
     setError(null);
 
-    // Stop mic and camera IMMEDIATELY when disconnect is detected
     teardownMicAndAudio();
     teardownCamera();
 
@@ -1060,7 +1075,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         await waitForTurnComplete(newClient, 15000);
       }
 
-      // Reattach mic and camera to new client
       await reattachMic(newClient);
       reattachCamera(newClient);
 
@@ -1272,7 +1286,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       tools: unknown[];
       voice: string;
     }) => {
-      // Create session logger
       const logger = new SessionLogger(sessionIdRef.current);
       loggerRef.current = logger;
       logger.log("session:init", {
@@ -1444,7 +1457,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     setAiStateDeduped("idle");
     setMicLevel(0);
     lastMicLevelRef.current = 0;
-    hideUploadButtonRef.current();
+    hideAttachmentButtonRef.current();
 
     if (visibilityHandlerRef.current) {
       document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
@@ -1553,22 +1566,174 @@ export function useLiveSession(): UseLiveSessionReturn {
     [queueContextMessage]
   );
 
-  // --- UI dismissals ---
-  const dismissUploadUI = useCallback(() => hideUploadButtonRef.current(), []);
-  const dismissCameraUI = useCallback(() => setShowCameraUI(false), []);
+  // --- Attachment UI dismissal ---
+  const dismissAttachmentUI = useCallback(() => hideAttachmentButtonRef.current(), []);
 
-  const onImageCaptured = useCallback(
-    (base64: string, mimeType: string) => {
-      setShowCameraUI(false);
-      hadUserInputSinceLastTurn.current = true;
-      clientRef.current?.sendImage(
-        base64,
-        mimeType,
-        "Here is the image I want to share with you. Please look at it and help me."
+  // -----------------------------------------------
+  // Unified attachment handler (documents + images)
+  // -----------------------------------------------
+
+  const handleAttachment = useCallback(async (file: File) => {
+    // Dismiss the attachment button immediately
+    hideAttachmentButtonRef.current();
+
+    if (isImageFile(file)) {
+      // --- IMAGE PATH: read as base64, send directly to Gemini ---
+      loggerRef.current?.log("attachment:image-start", {
+        fileName: file.name,
+        size: file.size,
+        mimeType: file.type,
+      });
+
+      // Validate image size
+      if (file.size > MAX_IMAGE_SIZE_MB * 1024 * 1024) {
+        loggerRef.current?.log("attachment:image-too-large", {
+          fileName: file.name,
+          sizeMB: (file.size / 1024 / 1024).toFixed(1),
+          maxMB: MAX_IMAGE_SIZE_MB,
+        });
+        setDocumentUploadStatus("error");
+        setDocumentUploadError(`Image too large. Maximum size is ${MAX_IMAGE_SIZE_MB}MB.`);
+        return;
+      }
+
+      try {
+        // Show brief "sending" state
+        setDocumentUploadStatus("uploading");
+        setDocumentUploadError(null);
+
+        // Read file as base64
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = reader.result as string;
+            // Strip the data:image/...;base64, prefix
+            const b64 = result.split(",")[1];
+            resolve(b64);
+          };
+          reader.onerror = () => reject(new Error("Failed to read image file"));
+          reader.readAsDataURL(file);
+        });
+
+        // Send to Gemini via the existing sendImage method
+        hadUserInputSinceLastTurn.current = true;
+        clientRef.current?.sendImage(
+          base64,
+          file.type || "image/jpeg",
+          "Here is an image I want to share with you. Please look at it and help me."
+        );
+
+        loggerRef.current?.log("attachment:image-sent", {
+          fileName: file.name,
+          mimeType: file.type,
+        });
+
+        // Notify AI via context
+        queueContextMessage(
+          `[ATTACHMENT: IMAGE_SENT] The student shared an image: "${file.name}". You should be able to see it now — respond naturally about what you see.`
+        );
+
+        // Show brief success toast
+        setDocumentUploadStatus("done");
+        setTimeout(() => setDocumentUploadStatus(null), 2000);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to send image";
+        loggerRef.current?.log("attachment:image-failed", {
+          fileName: file.name,
+          error: msg,
+        });
+        setDocumentUploadStatus("error");
+        setDocumentUploadError(msg);
+      }
+    } else if (isDocumentFile(file)) {
+      // --- DOCUMENT PATH: existing RAG pipeline ---
+      setDocumentUploadStatus("uploading");
+      setDocumentUploadError(null);
+
+      const uploadStart = Date.now();
+      loggerRef.current?.log("attachment:document-start", {
+        fileName: file.name,
+        size: file.size,
+      });
+
+      queueContextMessage(
+        `[ATTACHMENT: STARTED] filename: "${file.name}"`
       );
-    },
-    []
-  );
+
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("sessionId", sessionIdRef.current);
+        formData.append("namespace", namespaceRef.current);
+
+        const conversionTimer = setTimeout(() => {
+          setDocumentUploadStatus("converting");
+        }, 1500);
+
+        const indexingTimer = setTimeout(() => {
+          setDocumentUploadStatus("indexing");
+        }, 10000);
+
+        const res = await fetch("/api/documents/upload", {
+          method: "POST",
+          body: formData,
+        });
+
+        clearTimeout(conversionTimer);
+        clearTimeout(indexingTimer);
+
+        if (!res.ok) {
+          const data = await res.json();
+          throw new Error(data.error || "Upload failed");
+        }
+
+        const result = await res.json();
+
+        setDocumentUploadStatus("done");
+
+        loggerRef.current?.log("attachment:document-complete", {
+          fileName: result.title || result.fileName,
+          chunks: result.chunkCount,
+          durationMs: Date.now() - uploadStart,
+        });
+
+        queueContextMessage(
+          `[ATTACHMENT: DOCUMENT_READY] filename: "${result.title || result.fileName}", chunks: ${result.chunkCount}`
+        );
+
+        setTimeout(() => setDocumentUploadStatus(null), 3000);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Upload failed";
+        setDocumentUploadStatus("error");
+        setDocumentUploadError(msg);
+
+        loggerRef.current?.log("attachment:document-failed", {
+          fileName: file.name,
+          error: msg,
+          durationMs: Date.now() - uploadStart,
+        });
+
+        queueContextMessage(
+          `[ATTACHMENT: FAILED] filename: "${file.name}", error: "${msg}"`
+        );
+      }
+    } else {
+      // Unsupported file type
+      loggerRef.current?.log("attachment:unsupported", {
+        fileName: file.name,
+        mimeType: file.type,
+      });
+      setDocumentUploadStatus("error");
+      setDocumentUploadError(
+        `Unsupported file type. Please share a document (PDF, DOCX, TXT, MD) or image (JPEG, PNG, WEBP, GIF).`
+      );
+    }
+  }, [queueContextMessage]);
+
+  const clearUploadStatus = useCallback(() => {
+    setDocumentUploadStatus(null);
+    setDocumentUploadError(null);
+  }, []);
 
   // -----------------------------------------------
   // Live camera — start / stop / toggle
@@ -1582,7 +1747,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         return;
       }
 
-      // Already active
       if (cameraRef.current?.active) return;
 
       loggerRef.current?.log("camera:starting", { facingMode });
@@ -1592,17 +1756,11 @@ export function useLiveSession(): UseLiveSessionReturn {
         cameraRef.current = cam;
 
         const stream = await cam.start((base64Jpeg) => {
-          // Only send frames when not gated (AI is idle/listening).
-          // During AI speech/thinking, frames are silently dropped to
-          // prevent the model from interpreting video as ongoing input.
           if (!cameraGatedRef.current) {
             clientRef.current?.sendVideoFrame(base64Jpeg);
           }
         }, facingMode);
 
-        // Defensive: on some devices/browsers, opening a second getUserMedia
-        // stream (video) can cause the existing AudioContext to suspend.
-        // Resume it to ensure audio playback continues working.
         if (audioRef.current?.context?.state === "suspended") {
           loggerRef.current?.log("camera:resuming-audio-context");
           await audioRef.current.context.resume();
@@ -1613,7 +1771,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         loggerRef.current?.log("camera:started");
 
-        // Notify AI that the camera is now active
         queueContextMessage(
           "[CAMERA_STATE: ON] The student has turned on their live camera. " +
             "You can now see what they are showing you in real-time. " +
@@ -1625,7 +1782,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         });
         console.error("[useLiveSession] Camera start failed:", err);
 
-        // Clean up partial state
         cameraRef.current?.stop();
         cameraRef.current = null;
         setCameraActive(false);
@@ -1649,7 +1805,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
     loggerRef.current?.log("camera:stopped");
 
-    // Notify AI that the camera has been turned off
     if (statusRef.current === "connected") {
       queueContextMessage(
         "[CAMERA_STATE: OFF] The student has turned off their live camera. " +
@@ -1669,94 +1824,14 @@ export function useLiveSession(): UseLiveSessionReturn {
     [startCamera, stopCamera]
   );
 
-  // --- Mid-session document upload ---
-  const uploadDocument = useCallback(async (file: File) => {
-    hideUploadButtonRef.current();
-
-    setDocumentUploadStatus("uploading");
-    setDocumentUploadError(null);
-
-    const uploadStart = Date.now();
-    loggerRef.current?.log("upload:start", { fileName: file.name, size: file.size });
-
-    queueContextMessage(
-      `[UPLOAD_EVENT: STARTED] filename: "${file.name}"`
-    );
-
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      formData.append("sessionId", sessionIdRef.current);
-      formData.append("namespace", namespaceRef.current);
-
-      const conversionTimer = setTimeout(() => {
-        setDocumentUploadStatus("converting");
-      }, 1500);
-
-      const indexingTimer = setTimeout(() => {
-        setDocumentUploadStatus("indexing");
-      }, 10000);
-
-      const res = await fetch("/api/documents/upload", {
-        method: "POST",
-        body: formData,
-      });
-
-      clearTimeout(conversionTimer);
-      clearTimeout(indexingTimer);
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Upload failed");
-      }
-
-      const result = await res.json();
-
-      setDocumentUploadStatus("done");
-
-      loggerRef.current?.log("upload:complete", {
-        fileName: result.title || result.fileName,
-        chunks: result.chunkCount,
-        durationMs: Date.now() - uploadStart,
-      });
-
-      queueContextMessage(
-        `[UPLOAD_EVENT: COMPLETE] filename: "${result.title || result.fileName}", chunks: ${result.chunkCount}`
-      );
-
-      setTimeout(() => setDocumentUploadStatus(null), 3000);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Upload failed";
-      setDocumentUploadStatus("error");
-      setDocumentUploadError(msg);
-
-      loggerRef.current?.log("upload:failed", {
-        fileName: file.name,
-        error: msg,
-        durationMs: Date.now() - uploadStart,
-      });
-
-      queueContextMessage(
-        `[UPLOAD_EVENT: FAILED] filename: "${file.name}", error: "${msg}"`
-      );
-    }
-  }, [queueContextMessage]);
-
-  const clearUploadStatus = useCallback(() => {
-    setDocumentUploadStatus(null);
-    setDocumentUploadError(null);
-  }, []);
-
   return {
     status,
     aiState,
     micLevel,
     transcript,
     whiteboard,
-    showUploadUI,
-    uploadUIMessage,
-    showCameraUI,
-    cameraUIMessage,
+    showAttachmentUI,
+    attachmentUIMessage,
     error,
     documentUploadStatus,
     documentUploadError,
@@ -1774,10 +1849,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     clearWhiteboardHideRequest,
     clearWhiteboardShowRequest,
     notifyWhiteboardState,
-    dismissUploadUI,
-    dismissCameraUI,
-    onImageCaptured,
-    uploadDocument,
+    dismissAttachmentUI,
+    handleAttachment,
     clearUploadStatus,
     updateWhiteboardInput,
     editWhiteboardContent,

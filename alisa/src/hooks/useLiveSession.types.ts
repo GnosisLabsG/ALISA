@@ -58,10 +58,10 @@ export interface LiveSessionState {
   micLevel: number;
   transcript: string[];
   whiteboard: WhiteboardItem[];
-  showUploadUI: boolean;
-  uploadUIMessage: string;
-  showCameraUI: boolean;
-  cameraUIMessage: string;
+  /** Whether the attachment button is visible */
+  showAttachmentUI: boolean;
+  /** Message shown next to the attachment button */
+  attachmentUIMessage: string;
   error: string | null;
   documentUploadStatus: DocumentUploadStatus;
   documentUploadError: string | null;
@@ -82,10 +82,15 @@ export interface LiveSessionActions {
   sendText: (text: string) => void;
   removeWhiteboardItem: (id: string) => void;
   clearWhiteboard: () => void;
-  dismissUploadUI: () => void;
-  dismissCameraUI: () => void;
-  onImageCaptured: (base64: string, mimeType: string) => void;
-  uploadDocument: (file: File) => Promise<void>;
+  /** Dismiss the attachment button */
+  dismissAttachmentUI: () => void;
+  /**
+   * Handle a file selected by the student.
+   * Automatically routes based on file type:
+   *   - Documents (PDF, DOCX, TXT, MD) → RAG pipeline
+   *   - Images (JPEG, PNG, WEBP, GIF) → sent directly to Gemini
+   */
+  handleAttachment: (file: File) => Promise<void>;
   clearUploadStatus: () => void;
   clearWhiteboardHideRequest: () => void;
   clearWhiteboardShowRequest: () => void;

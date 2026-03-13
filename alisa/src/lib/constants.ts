@@ -60,6 +60,30 @@ export const EMBEDDING_BATCH_SIZE = 50;
 export const PINECONE_UPSERT_BATCH_SIZE = 100;
 export const MAX_UPLOAD_SIZE_MB = 50;
 
+// Attachment config — unified upload (documents + images)
+// Supported document types → routed to RAG pipeline
+export const ATTACHMENT_DOCUMENT_TYPES: Record<string, string> = {
+  "application/pdf": "pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "text/plain": "txt",
+  "text/markdown": "md",
+};
+
+// Supported image types → routed directly to Gemini via sendImage
+export const ATTACHMENT_IMAGE_TYPES: Record<string, string> = {
+  "image/jpeg": "jpeg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+// Max image size for direct send to Gemini (inline data limit is 20MB total request)
+// We cap at 10MB to leave room for the rest of the request payload.
+export const MAX_IMAGE_SIZE_MB = 10;
+
+// File input accept string for the unified attachment button
+export const ATTACHMENT_ACCEPT = ".pdf,.docx,.txt,.md,image/*";
+
 // Gemini tool response size limits
 // The Live API rejects payloads above ~15KB. We stay well under.
 export const MAX_TOOL_RESPONSE_CHARS = 10_000;

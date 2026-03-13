@@ -8,9 +8,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PhoneOff, Upload, X, Camera, CameraOff } from "lucide-react";
+import { PhoneOff, Paperclip, X, Camera, CameraOff } from "lucide-react";
 import { VoiceOrb } from "./VoiceOrb";
 import { cn } from "@/lib/utils";
+import { ATTACHMENT_ACCEPT } from "@/lib/constants";
 import type { AISpeakingState } from "@/hooks/useLiveSession.types";
 
 interface DraggableOrbProps {
@@ -18,10 +19,10 @@ interface DraggableOrbProps {
   micLevel: number;
   onEnd: () => void;
   onCloseWhiteboard: () => void;
-  showUploadButton?: boolean;
-  uploadDisabled?: boolean;
+  showAttachmentButton?: boolean;
+  attachmentDisabled?: boolean;
   onFileSelected?: (file: File) => void;
-  onDismissUpload?: () => void;
+  onDismissAttachment?: () => void;
   /** Whether the live camera is currently active */
   cameraActive?: boolean;
   /** Toggle camera on/off */
@@ -36,7 +37,7 @@ interface RadialAction {
   className: string;
   title: string;
   onClick?: () => void;
-  isUpload?: boolean;
+  isFileInput?: boolean;
 }
 
 const RADIAL_DISTANCE = 72;
@@ -62,10 +63,10 @@ export function DraggableOrb({
   micLevel,
   onEnd,
   onCloseWhiteboard,
-  showUploadButton,
-  uploadDisabled,
+  showAttachmentButton,
+  attachmentDisabled,
   onFileSelected,
-  onDismissUpload,
+  onDismissAttachment,
   cameraActive,
   onToggleCamera,
 }: DraggableOrbProps) {
@@ -100,12 +101,12 @@ export function DraggableOrb({
     };
   }, []);
 
-  // Auto-open menu when upload button appears
+  // Auto-open menu when attachment button appears
   useEffect(() => {
-    if (showUploadButton) {
+    if (showAttachmentButton) {
       setMenuOpen(true);
     }
-  }, [showUploadButton]);
+  }, [showAttachmentButton]);
 
   // --- Drag handlers ---
   const onPointerDown = useCallback(
@@ -128,7 +129,6 @@ export function DraggableOrb({
     if (!isDragging.current) return;
     const dx = e.clientX - dragStart.current.pointerX;
     const dy = e.clientY - dragStart.current.pointerY;
-    // Only count as drag if moved more than 5px
     if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
       didDrag.current = true;
     }
@@ -141,7 +141,6 @@ export function DraggableOrb({
 
   const onPointerUp = useCallback(() => {
     isDragging.current = false;
-    // Only toggle menu if it was a tap (no drag)
     if (!didDrag.current) {
       setMenuOpen((v) => !v);
     }
@@ -167,7 +166,7 @@ export function DraggableOrb({
     className: string;
     title: string;
     onClick?: () => void;
-    isUpload?: boolean;
+    isFileInput?: boolean;
   }[] = [
     {
       key: "close-wb",
@@ -203,31 +202,30 @@ export function DraggableOrb({
     });
   }
 
-  if (showUploadButton) {
+  // Unified attachment button (documents + images)
+  if (showAttachmentButton) {
     baseActions.push({
-      key: "upload",
-      icon: <Upload className="h-4 w-4" />,
+      key: "attach",
+      icon: <Paperclip className="h-4 w-4" />,
       className: cn(
         "bg-blue-500 text-white hover:bg-blue-600",
-        uploadDisabled && "opacity-50 pointer-events-none"
+        attachmentDisabled && "opacity-50 pointer-events-none"
       ),
-      title: "Upload document",
-      onClick: undefined, // handled by file input
+      title: "Attach file or image",
+      isFileInput: true,
     });
   }
 
   // Arc below the orb: 0°=right, 90°=down, 180°=left
-  // Spread from 30° to 150° so buttons fan out beneath
   const count = baseActions.length;
-  const arcStart = 40;
-  const arcEnd = 140;
+  const arcStart = 30;
+  const arcEnd = 150;
   const step = count > 1 ? (arcEnd - arcStart) / (count - 1) : 0;
 
   baseActions.forEach((action, i) => {
     actions.push({
       ...action,
       angle: count === 1 ? 90 : arcStart + step * i,
-      isUpload: action.key === "upload",
     });
   });
 
@@ -252,7 +250,7 @@ export function DraggableOrb({
             pointerEvents: menuOpen ? "auto" : "none",
           }}
         >
-          {action.isUpload ? (
+          {action.isFileInput ? (
             <label
               className={cn(
                 "flex h-11 w-11 cursor-pointer items-center justify-center rounded-full shadow-lg transition-all active:scale-90",
@@ -265,13 +263,13 @@ export function DraggableOrb({
               <input
                 type="file"
                 className="hidden"
-                accept=".pdf,.docx,.txt,.md"
-                disabled={uploadDisabled}
+                accept={ATTACHMENT_ACCEPT}
+                disabled={attachmentDisabled}
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f && onFileSelected) {
                     onFileSelected(f);
-                    onDismissUpload?.();
+                    onDismissAttachment?.();
                   }
                   e.target.value = "";
                   setMenuOpen(false);

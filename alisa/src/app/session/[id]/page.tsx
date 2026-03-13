@@ -19,21 +19,22 @@ import {
   Loader2,
   CheckCircle2,
   AlertCircle,
-  Upload,
+  Paperclip,
   Trash2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { ATTACHMENT_ACCEPT } from "@/lib/constants";
 import type { DocumentUploadStatus } from "@/hooks/useLiveSession.types";
 
 const uploadStatusConfig: Record<
   NonNullable<DocumentUploadStatus>,
   { label: string; color: string }
 > = {
-  uploading: { label: "Uploading document...", color: "text-blue-500" },
+  uploading: { label: "Sending...", color: "text-blue-500" },
   converting: { label: "Converting to text...", color: "text-blue-500" },
   indexing: { label: "Indexing for search...", color: "text-blue-500" },
-  done: { label: "Document ready!", color: "text-emerald-500" },
-  error: { label: "Upload failed", color: "text-red-500" },
+  done: { label: "Ready!", color: "text-emerald-500" },
+  error: { label: "Failed", color: "text-red-500" },
 };
 
 export default function SessionPage() {
@@ -139,15 +140,15 @@ export default function SessionPage() {
     session.connectWithData(data);
   }, [session, router]);
 
-  // --- File selected from inline upload button ---
+  // --- File selected from inline attachment button ---
   const handleFileSelected = useCallback(
     (file: File) => {
-      session.uploadDocument(file);
+      session.handleAttachment(file);
     },
     [session]
   );
 
-  const isUploadBusy =
+  const isAttachmentBusy =
     session.documentUploadStatus === "uploading" ||
     session.documentUploadStatus === "converting" ||
     session.documentUploadStatus === "indexing";
@@ -163,7 +164,7 @@ export default function SessionPage() {
       {/* Header */}
       <SessionHeader status={session.status} onBack={handleBack} />
 
-      {/* Document upload progress toast */}
+      {/* Upload/attachment progress toast */}
       {session.documentUploadStatus && (
         <UploadProgressToast
           status={session.documentUploadStatus}
@@ -205,13 +206,13 @@ export default function SessionPage() {
               onToggleCamera={() => session.toggleCamera()}
             />
 
-            {/* Inline upload button */}
-            <InlineUploadButton
-              visible={session.showUploadUI}
-              message={session.uploadUIMessage}
-              disabled={isUploadBusy}
+            {/* Inline attachment button */}
+            <InlineAttachmentButton
+              visible={session.showAttachmentUI}
+              message={session.attachmentUIMessage}
+              disabled={isAttachmentBusy}
               onFileSelected={handleFileSelected}
-              onDismiss={session.dismissUploadUI}
+              onDismiss={session.dismissAttachmentUI}
             />
           </div>
         </div>
@@ -300,44 +301,6 @@ export default function SessionPage() {
         )}
       </div>
 
-      {/* Camera UI overlay */}
-      {session.showCameraUI && (
-        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 sm:p-6 shadow-xl dark:bg-zinc-900">
-            <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
-              {session.cameraUIMessage}
-            </p>
-            <div className="flex gap-2">
-              <button
-                onClick={session.dismissCameraUI}
-                className="flex-1 rounded-lg border border-zinc-200 px-4 py-2 text-sm hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-              >
-                Cancel
-              </button>
-              <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-500 px-4 py-2 text-sm text-white hover:bg-blue-600">
-                Upload image
-                <input
-                  type="file"
-                  className="hidden"
-                  accept="image/*"
-                  capture="environment"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const reader = new FileReader();
-                    reader.onload = () => {
-                      const base64 = (reader.result as string).split(",")[1];
-                      session.onImageCaptured(base64, file.type);
-                    };
-                    reader.readAsDataURL(file);
-                  }}
-                />
-              </label>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Overlay for non-connected states */}
       <SessionOverlay
         status={session.status}
@@ -349,9 +312,9 @@ export default function SessionPage() {
   );
 }
 
-// --- Inline upload button ---
+// --- Inline attachment button ---
 
-function InlineUploadButton({
+function InlineAttachmentButton({
   visible,
   message,
   disabled,
@@ -377,16 +340,17 @@ function InlineUploadButton({
             disabled && "pointer-events-none opacity-50"
           )}
         >
-          <Upload className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-          Upload
+          <Paperclip className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          Attach
           <input
             type="file"
             className="hidden"
-            accept=".pdf,.docx,.txt,.md"
+            accept={ATTACHMENT_ACCEPT}
             disabled={disabled}
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) onFileSelected(file);
+              e.target.value = "";
             }}
           />
         </label>

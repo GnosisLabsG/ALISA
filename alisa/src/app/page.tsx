@@ -25,7 +25,7 @@ import {
   Loader2,
   CheckCircle2,
   AlertCircle,
-  Upload,
+  Paperclip,
   PhoneOff,
   PanelRightOpen,
   PanelRightClose,
@@ -33,6 +33,7 @@ import {
   CameraOff,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { ATTACHMENT_ACCEPT } from "@/lib/constants";
 import type { SessionData } from "@/lib/session/store";
 import type { DocumentUploadStatus } from "@/hooks/useLiveSession.types";
 
@@ -124,11 +125,11 @@ const uploadStatusCfg: Record<
   NonNullable<DocumentUploadStatus>,
   { label: string; color: string }
 > = {
-  uploading: { label: "Uploading document...", color: "text-blue-500" },
+  uploading: { label: "Sending...", color: "text-blue-500" },
   converting: { label: "Converting to text...", color: "text-blue-500" },
   indexing: { label: "Indexing for search...", color: "text-blue-500" },
-  done: { label: "Document ready!", color: "text-emerald-500" },
-  error: { label: "Upload failed", color: "text-red-500" },
+  done: { label: "Ready!", color: "text-emerald-500" },
+  error: { label: "Failed", color: "text-red-500" },
 };
 
 // ==============================================
@@ -377,15 +378,15 @@ export default function Page() {
   }, [sessionId, selectedDocs, namespace, session]);
 
   // -----------------------------------------------
-  // Session upload handler
+  // Session attachment handler
   // -----------------------------------------------
 
   const handleSessionFile = useCallback(
-    (file: File) => session.uploadDocument(file),
+    (file: File) => session.handleAttachment(file),
     [session]
   );
 
-  const isUploadBusy =
+  const isAttachmentBusy =
     session.documentUploadStatus === "uploading" ||
     session.documentUploadStatus === "converting" ||
     session.documentUploadStatus === "indexing";
@@ -402,7 +403,6 @@ export default function Page() {
       <div
         className={cn(
           "relative z-10 flex flex-1 flex-col items-center",
-          // When session is connected, switch to centered layout for the orb
           connected && "justify-center"
         )}
       >
@@ -410,7 +410,6 @@ export default function Page() {
         <div
           className={cn(
             "shrink-0 px-4 text-center",
-            // Spacing: enough breathing room but not percentage-based
             "pt-[max(1.5rem,8dvh)] pb-4 sm:pt-[max(3rem,12dvh)] sm:pb-8",
             "transition-all duration-500 ease-out",
             leaving && "opacity-0 -translate-y-8 pointer-events-none"
@@ -428,7 +427,6 @@ export default function Page() {
         <div
           className={cn(
             "flex flex-1 flex-col items-center justify-center shrink-0",
-            // Minimum height so the button area doesn't fully collapse
             "min-h-[180px] sm:min-h-[240px]",
             "transition-opacity duration-300",
             wbOpen && connected && "opacity-0 pointer-events-none"
@@ -516,12 +514,12 @@ export default function Page() {
               </button>
             </div>
 
-            <InlineUploadButton
-              visible={session.showUploadUI}
-              message={session.uploadUIMessage}
-              disabled={isUploadBusy}
+            <InlineAttachmentButton
+              visible={session.showAttachmentUI}
+              message={session.attachmentUIMessage}
+              disabled={isAttachmentBusy}
               onFileSelected={handleSessionFile}
-              onDismiss={session.dismissUploadUI}
+              onDismiss={session.dismissAttachmentUI}
             />
           </div>
         </div>
@@ -559,7 +557,6 @@ export default function Page() {
       </div>
 
       {/* ====== WHITEBOARD MODAL ====== */}
-      {/* Kept mounted while connected so animation/input state survives close/reopen */}
       {connected && (
         <div className={cn(!wbOpen && "hidden")}>
           <WhiteboardModal
@@ -580,10 +577,10 @@ export default function Page() {
           micLevel={session.micLevel}
           onEnd={handleEnd}
           onCloseWhiteboard={() => setWbOpenAndNotify(false)}
-          showUploadButton={session.showUploadUI}
-          uploadDisabled={isUploadBusy}
+          showAttachmentButton={session.showAttachmentUI}
+          attachmentDisabled={isAttachmentBusy}
           onFileSelected={handleSessionFile}
-          onDismissUpload={session.dismissUploadUI}
+          onDismissAttachment={session.dismissAttachmentUI}
           cameraActive={session.cameraActive}
           onToggleCamera={() => session.toggleCamera()}
         />
@@ -605,44 +602,6 @@ export default function Page() {
           error={session.documentUploadError}
           onDismiss={session.clearUploadStatus}
         />
-      )}
-
-      {/* ====== CAMERA UI OVERLAY ====== */}
-      {session.showCameraUI && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 sm:p-6 shadow-xl">
-            <p className="mb-4 text-sm text-zinc-600">
-              {session.cameraUIMessage}
-            </p>
-            <div className="flex gap-2">
-              <button
-                onClick={session.dismissCameraUI}
-                className="flex-1 rounded-lg border border-zinc-200 px-4 py-2 text-sm hover:bg-zinc-50"
-              >
-                Cancel
-              </button>
-              <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-500 px-4 py-2 text-sm text-white hover:bg-blue-600">
-                Upload image
-                <input
-                  type="file"
-                  className="hidden"
-                  accept="image/*"
-                  capture="environment"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const r = new FileReader();
-                    r.onload = () => {
-                      const b64 = (r.result as string).split(",")[1];
-                      session.onImageCaptured(b64, f.type);
-                    };
-                    r.readAsDataURL(f);
-                  }}
-                />
-              </label>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* ====== ERROR OVERLAY (mid-session disconnect) ====== */}
@@ -676,7 +635,7 @@ export default function Page() {
         reason={micDialogReason}
       />
 
-      {/* Hidden file input (landing uploads) */}
+      {/* Hidden file input (landing uploads — documents only) */}
       <input
         ref={fileInputRef}
         type="file"
@@ -695,10 +654,10 @@ export default function Page() {
 }
 
 // ==============================================
-// Inline Upload Button
+// Inline Attachment Button (unified: docs + images)
 // ==============================================
 
-function InlineUploadButton({
+function InlineAttachmentButton({
   visible,
   message,
   disabled,
@@ -723,16 +682,17 @@ function InlineUploadButton({
             disabled && "pointer-events-none opacity-50"
           )}
         >
-          <Upload className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-          Upload
+          <Paperclip className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          Attach
           <input
             type="file"
             className="hidden"
-            accept=".pdf,.docx,.txt,.md"
+            accept={ATTACHMENT_ACCEPT}
             disabled={disabled}
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) onFileSelected(f);
+              e.target.value = "";
             }}
           />
         </label>
