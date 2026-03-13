@@ -1,10 +1,27 @@
 // src/lib/session/tools.ts
+//
+// Function declarations for the Gemini Live session.
+//
+// Tools marked with behavior: "NON_BLOCKING" execute asynchronously —
+// the AI continues speaking while the tool runs in the background.
+// The `scheduling` field in the tool response controls what happens
+// when the result arrives:
+//   - "SILENT": absorb silently (whiteboard writes, UI toggles)
+//   - "WHEN_IDLE": process after current speech (camera UI)
+//   - "INTERRUPT": stop and process immediately (not used here)
+//
+// Blocking tools (no behavior field) pause the conversation until
+// the response is received. Used for tools where the AI needs
+// the result to continue (search, reading inputs).
 
 import type { Tool } from "@/lib/gemini/types";
 
 export const SESSION_TOOLS: Tool[] = [
   {
     functionDeclarations: [
+      // -----------------------------------------------
+      // BLOCKING — AI needs the result to answer
+      // -----------------------------------------------
       {
         name: "search_knowledge_base",
         description:
@@ -25,7 +42,45 @@ export const SESSION_TOOLS: Tool[] = [
         },
       },
       {
+        name: "get_whiteboard_contents",
+        description:
+          "Retrieve all items currently displayed on the whiteboard. " +
+          "Use this when the student asks about what's on the whiteboard, " +
+          "wants a summary of everything shown, or references previous visual content. " +
+          "Returns a text representation of all whiteboard items including their IDs " +
+          "(needed for edit_whiteboard_item and remove_whiteboard_item).",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
+        },
+      },
+      {
+        name: "get_user_inputs",
+        description:
+          "Read all input values that the student has typed into a whiteboard section's " +
+          "input zones ({{input:id:placeholder}} fields). Use this to check the student's " +
+          "answers before grading or giving feedback.\n\n" +
+          "Returns a map of { inputId: value } for all input zones in the section, " +
+          "plus whether the inputs are currently locked.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            itemId: {
+              type: "STRING",
+              description: "The ID of the whiteboard item containing the input zones.",
+            },
+          },
+          required: ["itemId"],
+        },
+      },
+
+      // -----------------------------------------------
+      // NON_BLOCKING — AI keeps talking, result absorbed silently
+      // -----------------------------------------------
+      {
         name: "add_to_whiteboard",
+        behavior: "NON_BLOCKING",
         description:
           "Write content to the whiteboard — like a teacher writing on a board. " +
           "Each call APPENDS a new section below existing content. The whiteboard " +
@@ -61,6 +116,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "edit_whiteboard_item",
+        behavior: "NON_BLOCKING",
         description:
           "Edit content within a specific whiteboard section using find-and-replace. " +
           "Use this to fix typos, update values, change wording, or remove specific " +
@@ -95,6 +151,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "remove_whiteboard_item",
+        behavior: "NON_BLOCKING",
         description:
           "Remove an entire section from the whiteboard by its ID. " +
           "Use this when a section is no longer needed, the student asks to " +
@@ -114,21 +171,8 @@ export const SESSION_TOOLS: Tool[] = [
         },
       },
       {
-        name: "get_whiteboard_contents",
-        description:
-          "Retrieve all items currently displayed on the whiteboard. " +
-          "Use this when the student asks about what's on the whiteboard, " +
-          "wants a summary of everything shown, or references previous visual content. " +
-          "Returns a text representation of all whiteboard items including their IDs " +
-          "(needed for edit_whiteboard_item and remove_whiteboard_item).",
-        parameters: {
-          type: "OBJECT",
-          properties: {},
-          required: [],
-        },
-      },
-      {
         name: "clear_whiteboard",
+        behavior: "NON_BLOCKING",
         description:
           "Remove all items from the whiteboard. Use when the student asks to " +
           "clear the board, start fresh, or reset the visual content.",
@@ -140,6 +184,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "open_whiteboard",
+        behavior: "NON_BLOCKING",
         description:
           "Open/show the whiteboard panel without adding any content. " +
           "Use when the student asks to 'open the whiteboard', 'show the board', " +
@@ -154,6 +199,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "hide_whiteboard",
+        behavior: "NON_BLOCKING",
         description:
           "Close/hide the whiteboard panel without clearing its contents. " +
           "The items remain saved and will reappear when the whiteboard is opened again. " +
@@ -166,26 +212,8 @@ export const SESSION_TOOLS: Tool[] = [
         },
       },
       {
-        name: "get_user_inputs",
-        description:
-          "Read all input values that the student has typed into a whiteboard section's " +
-          "input zones ({{input:id:placeholder}} fields). Use this to check the student's " +
-          "answers before grading or giving feedback.\n\n" +
-          "Returns a map of { inputId: value } for all input zones in the section, " +
-          "plus whether the inputs are currently locked.",
-        parameters: {
-          type: "OBJECT",
-          properties: {
-            itemId: {
-              type: "STRING",
-              description: "The ID of the whiteboard item containing the input zones.",
-            },
-          },
-          required: ["itemId"],
-        },
-      },
-      {
         name: "lock_inputs",
+        behavior: "NON_BLOCKING",
         description:
           "Lock all input zones in a whiteboard section, making them read-only. " +
           "The student's typed answers become static text that can no longer be edited. " +
@@ -205,6 +233,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "unlock_inputs",
+        behavior: "NON_BLOCKING",
         description:
           "Unlock all input zones in a whiteboard section, making them editable again. " +
           "Use this when the student asks to change their answer, try again, or redo " +
@@ -222,6 +251,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "highlight_whiteboard",
+        behavior: "NON_BLOCKING",
         description:
           "Highlight or color specific text within a whiteboard section. " +
           "Wraps the target text with visual styling that persists on the board.\n\n" +
@@ -258,6 +288,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "show_upload_ui",
+        behavior: "NON_BLOCKING",
         description:
           "Show the document upload button to the student. There is NO upload button " +
           "visible by default — this is the ONLY way for the student to upload files. " +
@@ -277,6 +308,7 @@ export const SESSION_TOOLS: Tool[] = [
       },
       {
         name: "hide_upload_ui",
+        behavior: "NON_BLOCKING",
         description:
           "Hide/dismiss the document upload button from the screen. " +
           "Use this when the student changes their mind about uploading.",
@@ -286,8 +318,13 @@ export const SESSION_TOOLS: Tool[] = [
           required: [],
         },
       },
+
+      // -----------------------------------------------
+      // NON_BLOCKING + WHEN_IDLE — show UI after AI finishes speaking
+      // -----------------------------------------------
       {
         name: "show_camera_ui",
+        behavior: "NON_BLOCKING",
         description:
           "Show the camera or image upload interface. Use when the student wants to " +
           "take a photo of a problem, equation, handwritten notes, or a textbook page.",
@@ -306,3 +343,29 @@ export const SESSION_TOOLS: Tool[] = [
     ],
   },
 ];
+
+// -----------------------------------------------
+// Helper: Set of NON_BLOCKING tool names
+// Used by useLiveSession to skip audio gating and
+// add scheduling to tool responses.
+// -----------------------------------------------
+
+export const NON_BLOCKING_TOOLS = new Set([
+  "add_to_whiteboard",
+  "edit_whiteboard_item",
+  "remove_whiteboard_item",
+  "clear_whiteboard",
+  "open_whiteboard",
+  "hide_whiteboard",
+  "lock_inputs",
+  "unlock_inputs",
+  "highlight_whiteboard",
+  "show_upload_ui",
+  "hide_upload_ui",
+  "show_camera_ui",
+]);
+
+/** Tools that should use WHEN_IDLE scheduling instead of SILENT */
+export const WHEN_IDLE_TOOLS = new Set([
+  "show_camera_ui",
+]);

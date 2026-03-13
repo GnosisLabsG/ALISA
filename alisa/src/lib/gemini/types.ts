@@ -15,6 +15,18 @@ export interface GeminiLiveConfig {
 export interface FunctionDeclaration {
   name: string;
   description: string;
+  /**
+   * Controls whether the function blocks the conversation while executing.
+   * - undefined / omitted: blocking (default) — conversation pauses until response
+   * - "NON_BLOCKING": conversation continues while function executes in background
+   *
+   * For NON_BLOCKING functions, include `scheduling` in the FunctionResponse
+   * to control what happens when the result arrives:
+   * - "INTERRUPT": stop speaking and process result immediately
+   * - "WHEN_IDLE": process result after current response finishes
+   * - "SILENT": absorb result silently for later use
+   */
+  behavior?: "NON_BLOCKING";
   parameters?: {
     type: string;
     properties: Record<string, {

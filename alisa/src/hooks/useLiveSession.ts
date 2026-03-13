@@ -58,6 +58,7 @@ import {
   MAX_WHITEBOARD_ITEM_SERIALIZED_CHARS,
   ECHO_SUPPRESSION_THRESHOLD,
 } from "@/lib/constants";
+import { NON_BLOCKING_TOOLS, WHEN_IDLE_TOOLS } from "@/lib/session/tools";
 
 // Minimum interval between turn_complete events to be considered distinct.
 const TURN_COMPLETE_DEDUP_MS = 600;
@@ -406,10 +407,17 @@ export function useLiveSession(): UseLiveSessionReturn {
       if (!client) return;
 
       const toolStart = Date.now();
-      client.markToolCallPending();
-      setAiStateDeduped("thinking");
+      const isNonBlocking = NON_BLOCKING_TOOLS.has(name);
 
-      loggerRef.current?.log("tool:exec-start", { id, name });
+      // Only gate audio/video for blocking tools.
+      // NON_BLOCKING tools run asynchronously — the server doesn't
+      // enter the blocking state, so realtimeInput can continue flowing.
+      if (!isNonBlocking) {
+        client.markToolCallPending();
+        setAiStateDeduped("thinking");
+      }
+
+      loggerRef.current?.log("tool:exec-start", { id, name, nonBlocking: isNonBlocking });
 
       try {
         await withTimeout(
@@ -443,8 +451,10 @@ export function useLiveSession(): UseLiveSessionReturn {
           console.error("[useLiveSession] Failed to send error tool response");
         }
       } finally {
-        client.clearToolCallPending();
-        lastToolCallResolvedAt.current = Date.now();
+        if (!isNonBlocking) {
+          client.clearToolCallPending();
+          lastToolCallResolvedAt.current = Date.now();
+        }
       }
     },
     [setAiStateDeduped]
@@ -460,6 +470,12 @@ export function useLiveSession(): UseLiveSessionReturn {
     name: string,
     args: Record<string, unknown>
   ): Promise<void> {
+    // Determine scheduling for NON_BLOCKING tools
+    const scheduling: "SILENT" | "WHEN_IDLE" | undefined =
+      WHEN_IDLE_TOOLS.has(name) ? "WHEN_IDLE"
+        : NON_BLOCKING_TOOLS.has(name) ? "SILENT"
+          : undefined;
+
     switch (name) {
       case "search_knowledge_base": {
         const res = await fetch("/api/session/search-knowledge", {
@@ -492,14 +508,14 @@ export function useLiveSession(): UseLiveSessionReturn {
             note:
               "Use these results to answer the student. If results contain " +
               "image URLs, embed them in your whiteboard markdown with ![alt](url). " +
-              "If results contain LaTeX, include it naturally with $ or $$ delimiters.",
-          });
+              "If results contain LaTeX, include it naturally with $ or $ delimiters.",
+          }, scheduling);
         } else {
           client.sendToolResponse(id, name, {
             results: "",
             count: 0,
             note: "No relevant information found in the knowledge base.",
-          });
+          }, scheduling);
         }
         break;
       }
@@ -521,7 +537,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           displayed: true,
           itemId: newItem.id,
           totalItems: currentCount,
-        });
+        }, scheduling);
         break;
       }
 
@@ -537,7 +553,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -545,7 +561,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Text not found in item "${itemId}". The oldText must match exactly (case-sensitive). Use get_whiteboard_contents to see the exact content.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -564,7 +580,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             newText === ""
               ? `Removed "${oldText.slice(0, 50)}${oldText.length > 50 ? "..." : ""}" from the section.`
               : `Replaced text in section. The whiteboard has been updated.`,
-        });
+        }, scheduling);
         break;
       }
 
@@ -577,7 +593,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -588,7 +604,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           success: true,
           removedItemId: itemId,
           remainingItems: remaining,
-        });
+        }, scheduling);
         break;
       }
 
@@ -604,7 +620,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -612,7 +628,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Text not found in item "${itemId}". The targetText must match exactly.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -652,7 +668,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           itemId,
           style,
           note: `Applied "${style}" styling to the target text.`,
-        });
+        }, scheduling);
         break;
       }
 
@@ -665,7 +681,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -686,7 +702,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             inputCount === 0
               ? "This section has no input zones."
               : `${filledCount}/${inputCount} inputs filled.`,
-        });
+        }, scheduling);
         break;
       }
 
@@ -699,7 +715,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -709,7 +725,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             itemId,
             note: "Inputs were already locked.",
             inputs: target.inputs || {},
-          });
+          }, scheduling);
           break;
         }
 
@@ -726,7 +742,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           locked: true,
           inputs,
           note: "All input zones are now locked. The student can no longer edit their answers.",
-        });
+        }, scheduling);
         break;
       }
 
@@ -739,7 +755,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           client.sendToolResponse(id, name, {
             success: false,
             error: `Item not found: "${itemId}". Use get_whiteboard_contents to see current item IDs.`,
-          });
+          }, scheduling);
           break;
         }
 
@@ -748,7 +764,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             success: true,
             itemId,
             note: "Inputs were already unlocked.",
-          });
+          }, scheduling);
           break;
         }
 
@@ -764,7 +780,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           locked: false,
           inputs: target.inputs || {},
           note: "All input zones are now unlocked. The student can edit their answers again.",
-        });
+        }, scheduling);
         break;
       }
 
@@ -774,7 +790,7 @@ export function useLiveSession(): UseLiveSessionReturn {
           totalItems: whiteboardRef.current.length,
           panelOpen: whiteboardOpenRef.current,
           contents: serialized,
-        });
+        }, scheduling);
         break;
       }
 
@@ -784,7 +800,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         client.sendToolResponse(id, name, {
           cleared: true,
           itemsRemoved: count,
-        });
+        }, scheduling);
         break;
       }
 
@@ -794,7 +810,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         client.sendToolResponse(id, name, {
           hidden: true,
           note: "Whiteboard panel closed. Items are preserved and will reappear when reopened.",
-        });
+        }, scheduling);
         break;
       }
 
@@ -808,7 +824,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             whiteboardRef.current.length > 0
               ? `Whiteboard panel opened with ${whiteboardRef.current.length} existing item(s).`
               : "Whiteboard panel opened. It is currently empty.",
-        });
+        }, scheduling);
         break;
       }
 
@@ -816,13 +832,13 @@ export function useLiveSession(): UseLiveSessionReturn {
         showUploadButtonRef.current(
           (args.message as string) || "Upload a document"
         );
-        client.sendToolResponse(id, name, { displayed: true });
+        client.sendToolResponse(id, name, { displayed: true }, scheduling);
         break;
       }
 
       case "hide_upload_ui": {
         hideUploadButtonRef.current();
-        client.sendToolResponse(id, name, { dismissed: true });
+        client.sendToolResponse(id, name, { dismissed: true }, scheduling);
         break;
       }
 
@@ -831,7 +847,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         setCameraUIMessage(
           (args.message as string) || "Take a photo or upload an image"
         );
-        client.sendToolResponse(id, name, { displayed: true });
+        client.sendToolResponse(id, name, { displayed: true }, scheduling);
         break;
       }
 

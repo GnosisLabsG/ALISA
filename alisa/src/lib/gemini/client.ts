@@ -570,13 +570,27 @@ export class GeminiLiveClient {
     this.send(releaseMsg);
   }
 
+  /**
+   * Send a tool/function response back to Gemini.
+   *
+   * @param id - The function call ID from the tool_call event
+   * @param name - The function name
+   * @param response - The response payload
+   * @param scheduling - For NON_BLOCKING tools: "SILENT", "WHEN_IDLE", or "INTERRUPT"
+   */
   sendToolResponse(
     id: string,
     name: string,
-    response: Record<string, unknown>
+    response: Record<string, unknown>,
+    scheduling?: "SILENT" | "WHEN_IDLE" | "INTERRUPT"
   ) {
-    const serialized = JSON.stringify(response);
-    let safeResponse = response;
+    // Inject scheduling into the response for NON_BLOCKING tools
+    const finalResponse = scheduling
+      ? { ...response, scheduling }
+      : response;
+
+    const serialized = JSON.stringify(finalResponse);
+    let safeResponse = finalResponse;
 
     if (serialized.length > MAX_TOOL_RESPONSE_CHARS) {
       this.logger?.log("tool:response-truncated", {
@@ -584,13 +598,14 @@ export class GeminiLiveClient {
         originalSize: serialized.length,
         limit: MAX_TOOL_RESPONSE_CHARS,
       });
-      safeResponse = truncateToolResponse(response, MAX_TOOL_RESPONSE_CHARS);
+      safeResponse = truncateToolResponse(finalResponse, MAX_TOOL_RESPONSE_CHARS);
     }
 
     this.logger?.log("tool:response-sent", {
       id,
       name,
       size: JSON.stringify(safeResponse).length,
+      scheduling: scheduling || "blocking",
     });
 
     const msg: ToolResponseMessage = {
