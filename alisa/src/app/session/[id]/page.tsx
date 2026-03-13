@@ -176,6 +176,7 @@ export default function SessionPage() {
       {isConnected && session.cameraActive && (
         <CameraPreview
           stream={session.cameraStream}
+          position={whiteboardVisible ? "top-left" : "top-right"}
           onClose={() => session.stopCamera()}
         />
       )}

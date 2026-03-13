@@ -593,6 +593,7 @@ export default function Page() {
       {connected && session.cameraActive && (
         <CameraPreview
           stream={session.cameraStream}
+          position={wbOpen ? "top-left" : "top-right"}
           onClose={() => session.stopCamera()}
         />
       )}
