@@ -5,8 +5,11 @@
 //   1. Send file to Modal for conversion (PDF→MinerU, DOCX→Pandoc)
 //      Modal handles image extraction + Supabase upload internally
 //   2. Send markdown to Modal chunker (Docling + Voyage semantic chunking)
+//      Chunker produces: contextual_text, sparse_values, rich metadata
 //   3. Embed chunks (OpenAI text-embedding-3-large)
+//      Uses contextual_text for embedding when available (Contextual Retrieval)
 //   4. Upsert to Pinecone (session namespace)
+//      Includes sparse vectors for hybrid search when available
 //
 // Accepts: multipart FormData with fields:
 //   - file: the document file
@@ -33,6 +36,16 @@ const SUPPORTED_TYPES: Record<string, string> = {
 
 // Agent ID used for Modal storage paths
 const AGENT_ID = "alisa";
+
+/**
+ * Get the text to embed for a chunk.
+ * Prefers contextual_text (LLM-enhanced) over plain text.
+ * This is the key to Contextual Retrieval — the embedding captures
+ * richer semantic context from the LLM-generated prefix.
+ */
+function getEmbeddingText(chunk: ModalChunk): string {
+  return chunk.contextual_text || chunk.text;
+}
 
 export async function POST(req: NextRequest) {
   const startTime = Date.now();
@@ -103,12 +116,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Diagnostic: log markdown preview to check image URLs
     console.log(`[upload] Converted: ${markdown.length} chars, title: "${title}"`);
+    console.log(`[upload] Markdown preview (first 1000 chars):`, markdown.slice(0, 1000));
 
     // -----------------------------------------------
     // 3. Chunk the document
     //    PDF/DOCX: Modal semantic chunker (Docling + Voyage)
-    //    TXT/MD: simple local chunking
+    //      → produces contextual_text + sparse_values
+    //    TXT/MD: simple local chunking (no contextual/sparse)
     // -----------------------------------------------
     console.log("[upload] Step 2/3: Chunking...");
     let chunks: ModalChunk[];
@@ -116,7 +132,13 @@ export async function POST(req: NextRequest) {
     if (fileType === "txt" || fileType === "md") {
       chunks = simpleChunk(markdown, documentId, file.name);
     } else {
-      chunks = await chunkDocument(markdown, documentId, AGENT_ID);
+      chunks = await chunkDocument(
+        markdown,
+        documentId,
+        AGENT_ID,
+        fileType,     // source_type: "pdf" or "docx"
+        file.name     // source_file: original filename
+      );
     }
 
     if (chunks.length === 0) {
@@ -126,10 +148,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    console.log(`[upload] Chunked into ${chunks.length} pieces`);
+    // Log contextual retrieval stats
+    const contextualCount = chunks.filter(
+      (c) => c.contextual_text && c.contextual_text !== c.text
+    ).length;
+    const sparseCount = chunks.filter(
+      (c) => c.sparse_values && c.sparse_values.indices.length > 0
+    ).length;
+    console.log(
+      `[upload] Chunked into ${chunks.length} pieces ` +
+        `(${contextualCount} contextual, ${sparseCount} with sparse vectors)`
+    );
 
     // -----------------------------------------------
     // 4. Embed all chunks + upsert to Pinecone
+    //    Uses contextual_text for embedding (Contextual Retrieval)
+    //    Includes sparse vectors for hybrid search
     // -----------------------------------------------
     console.log("[upload] Step 3/3: Embedding & indexing...");
 
@@ -144,12 +178,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const texts = validChunks.map((c) => c.text);
+    // Use contextual_text for embedding when available, fall back to text
+    const textsToEmbed = validChunks.map((c) => getEmbeddingText(c));
     const allEmbeddings: number[][] = [];
 
     // Batch embeddings to stay within OpenAI limits
-    for (let i = 0; i < texts.length; i += EMBEDDING_BATCH_SIZE) {
-      const batch = texts.slice(i, i + EMBEDDING_BATCH_SIZE);
+    for (let i = 0; i < textsToEmbed.length; i += EMBEDDING_BATCH_SIZE) {
+      const batch = textsToEmbed.slice(i, i + EMBEDDING_BATCH_SIZE);
       console.log(`[upload] Embedding batch ${i / EMBEDDING_BATCH_SIZE + 1}: ${batch.length} texts`);
       const batchEmbeddings = await embedTexts(batch);
       console.log(`[upload] Got ${batchEmbeddings.length} embeddings (dim: ${batchEmbeddings[0]?.length})`);
@@ -158,31 +193,63 @@ export async function POST(req: NextRequest) {
 
     console.log(`[upload] Total embeddings: ${allEmbeddings.length}`);
 
-    // Build vectors array
+    // Build vectors array with rich metadata + sparse vectors
     const vectors = [];
 
     for (let i = 0; i < validChunks.length; i++) {
+      const chunk = validChunks[i];
       const embedding = allEmbeddings[i];
       if (!embedding || embedding.length === 0) {
         console.warn(`[upload] Skipping chunk ${i}: no embedding`);
         continue;
       }
 
-      // Truncate text for metadata (Pinecone 40KB limit per vector)
-      const metadataText = validChunks[i].text.slice(0, 8000);
+      // Store original text for display/reranking (Pinecone 40KB limit per vector)
+      const metadataText = chunk.text.slice(0, 8000);
 
-      vectors.push({
+      // Build rich metadata
+      const metadata: Record<string, unknown> = {
+        // Core fields
+        text: metadataText,
+        document_id: documentId,
+        document_name: file.name,
+        chunk_index: i,
+
+        // Structural metadata from chunker
+        headings: (chunk.metadata.headings || []).join(" > "),
+        content_type: chunk.metadata.content_type || "text",
+        source_type: chunk.metadata.source_type || fileType,
+        chunk_type: chunk.metadata.type || "content", // "schema" or "content"
+
+        // Statistics
+        char_count: chunk.statistics?.char_count || chunk.text.length,
+
+        // Pipeline flags (useful for debugging in Pinecone dashboard)
+        has_contextual: !!(chunk.contextual_text && chunk.contextual_text !== chunk.text),
+        has_sparse: !!(chunk.sparse_values && chunk.sparse_values.indices.length > 0),
+      };
+
+      // Include source_url for web source chunks
+      if (chunk.source_url) {
+        metadata.source_url = chunk.source_url;
+      }
+
+      // Build the vector record
+      const record: Record<string, unknown> = {
         id: `${documentId}-chunk-${i}`,
         values: embedding.map((v: number) => Number(v)),
-        metadata: {
-          text: metadataText,
-          document_id: documentId,
-          document_name: file.name,
-          headings: (validChunks[i].metadata.headings || []).join(" > "),
-          content_type: validChunks[i].metadata.content_type || "text",
-          chunk_index: i,
-        },
-      });
+        metadata,
+      };
+
+      // Include sparse values for hybrid search when available
+      if (chunk.sparse_values && chunk.sparse_values.indices.length > 0) {
+        record.sparseValues = {
+          indices: chunk.sparse_values.indices,
+          values: chunk.sparse_values.values,
+        };
+      }
+
+      vectors.push(record);
     }
 
     console.log(`[upload] Vectors to upsert: ${vectors.length}`);
@@ -194,21 +261,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Debug: log exact shape of first record
+    // Debug: log shape of first record
     const sample = vectors[0];
     console.log(`[upload] Sample record shape:`, JSON.stringify({
       id: sample.id,
-      valuesType: typeof sample.values,
-      valuesIsArray: Array.isArray(sample.values),
-      valuesLength: sample.values.length,
-      metadataKeys: Object.keys(sample.metadata),
+      valuesLength: (sample.values as number[]).length,
+      hasSparse: !!sample.sparseValues,
+      sparseLength: sample.sparseValues
+        ? (sample.sparseValues as { indices: number[] }).indices.length
+        : 0,
+      metadataKeys: Object.keys(sample.metadata as Record<string, unknown>),
     }));
 
     // Upsert to Pinecone
     const index = getIndex();
     const ns = index.namespace(namespace);
 
-    // Try upserting a single record first to isolate the issue
+    // Test single upsert first to isolate issues
     try {
       console.log(`[upload] Testing single vector upsert...`);
       await ns.upsert({ records: [vectors[0]] });
@@ -219,7 +288,7 @@ export async function POST(req: NextRequest) {
       throw singleErr;
     }
 
-    // Now upsert the rest in batches
+    // Upsert the rest in batches
     if (vectors.length > 1) {
       for (let i = 1; i < vectors.length; i += PINECONE_UPSERT_BATCH_SIZE) {
         const batch = vectors.slice(i, i + PINECONE_UPSERT_BATCH_SIZE);
@@ -249,6 +318,8 @@ export async function POST(req: NextRequest) {
 
 // -----------------------------------------------
 // Simple local chunking for TXT/MD files
+// (No contextual retrieval or sparse vectors — these
+// are lightweight files that don't go through Modal)
 // -----------------------------------------------
 
 function simpleChunk(
@@ -272,7 +343,12 @@ function simpleChunk(
         metadata: {
           headings: [fileName],
           content_type: "text",
-          chunk_index: chunks.length,
+          source_type: fileName.endsWith(".md") ? "md" : "txt",
+          source_file: fileName,
+          type: "content",
+        },
+        statistics: {
+          char_count: current.trim().length,
         },
       });
 
@@ -290,7 +366,12 @@ function simpleChunk(
       metadata: {
         headings: [fileName],
         content_type: "text",
-        chunk_index: chunks.length,
+        source_type: fileName.endsWith(".md") ? "md" : "txt",
+        source_file: fileName,
+        type: "content",
+      },
+      statistics: {
+        char_count: current.trim().length,
       },
     });
   }

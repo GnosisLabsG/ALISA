@@ -23,33 +23,59 @@ export interface PineconeChunk {
     headings?: string[];
     content_type?: string;
     document_id?: string;
-    agent_id?: string;
+    source_type?: string;
+    source_url?: string;
+    chunk_type?: string;
+    has_contextual?: boolean;
+    has_sparse?: boolean;
     [key: string]: unknown;
   };
 }
 
 /**
  * Query Pinecone for relevant chunks.
- * @param embedding - The query embedding vector
+ * Supports hybrid dense+sparse search when a sparseVector is provided.
+ *
+ * For hybrid search, the index must use dotproduct metric.
+ * The caller should pre-scale dense and sparse vectors using hybridScale()
+ * before passing them here (alpha weighting).
+ *
+ * @param embedding - The query embedding vector (dense)
  * @param namespace - Session namespace
  * @param topK - Number of results
  * @param filter - Optional metadata filter
+ * @param sparseVector - Optional BM25 sparse vector for hybrid search
  */
 export async function queryPinecone(
   embedding: number[],
   namespace: string,
   topK = 20,
-  filter?: Record<string, unknown>
+  filter?: Record<string, unknown>,
+  sparseVector?: { indices: number[]; values: number[] }
 ): Promise<PineconeChunk[]> {
   const index = getIndex();
   const ns = index.namespace(namespace);
 
-  const results = await ns.query({
+  // Build query params
+  const queryParams: Record<string, unknown> = {
     vector: embedding,
     topK,
     includeMetadata: true,
-    filter,
-  });
+  };
+
+  if (filter) {
+    queryParams.filter = filter;
+  }
+
+  // Add sparse vector for hybrid search (requires dotproduct metric index)
+  if (sparseVector && sparseVector.indices.length > 0) {
+    queryParams.sparseVector = {
+      indices: sparseVector.indices,
+      values: sparseVector.values,
+    };
+  }
+
+  const results = await ns.query(queryParams);
 
   return (results.matches || []).map((m) => ({
     id: m.id,
@@ -71,8 +97,6 @@ export async function deleteNamespace(namespace: string): Promise<void> {
     console.log(`[pinecone] Deleted namespace: ${namespace}`);
   } catch (err: unknown) {
     // Pinecone returns 404 if namespace is already empty — safe to ignore.
-    // We check the message string because class names get minified by bundlers,
-    // so constructor.name === "PineconeNotFoundError" won't work in production.
     const is404 =
       err instanceof Error &&
       (err.message?.includes("404") || err.message?.includes("not found"));
