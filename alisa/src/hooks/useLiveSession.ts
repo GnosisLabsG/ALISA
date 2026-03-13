@@ -29,6 +29,8 @@
 //     paused during reconnection and torn down on session end
 //   - Unified attachments: single entry point for documents + images,
 //     auto-routed by file type
+//   - Interactive canvas: CanvasBridge places AI content on Excalidraw canvas,
+//     CanvasSnapshotEngine captures user drawings and sends to Gemini
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -41,6 +43,8 @@ import { GeminiLiveClient } from "@/lib/gemini";
 import type { GeminiLiveEvent, Tool } from "@/lib/gemini";
 import { AudioEngine, VolumeMonitor } from "@/lib/audio";
 import { CameraEngine } from "@/lib/camera";
+import { CanvasBridge, CanvasSnapshotEngine } from "@/lib/canvas";
+import type { CanvasHandle } from "@/components/session/whiteboard/canvas";
 import { SessionLogger } from "@/lib/session/logger";
 import type { SessionData } from "@/lib/session/store";
 import type {
@@ -213,6 +217,10 @@ export function useLiveSession(): UseLiveSessionReturn {
   // Logger
   const loggerRef = useRef<SessionLogger | null>(null);
 
+  // Canvas bridge + snapshot engine
+  const canvasBridgeRef = useRef<CanvasBridge>(new CanvasBridge());
+  const snapshotEngineRef = useRef<CanvasSnapshotEngine>(new CanvasSnapshotEngine());
+
   // Context message queue + debounce
   const pendingContextQueue = useRef<string[]>([]);
   const contextDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -306,6 +314,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       audioRef.current?.destroy();
       volumeRef.current?.stop();
       cameraRef.current?.stop();
+      snapshotEngineRef.current.stop();
       if (attachmentDismissTimerRef.current)
         clearTimeout(attachmentDismissTimerRef.current);
       if (contextDebounceTimer.current)
@@ -543,6 +552,20 @@ export function useLiveSession(): UseLiveSessionReturn {
         setWhiteboard((prev) => [...prev, newItem]);
         whiteboardOpenRef.current = true;
 
+        // --- Canvas bridge: place visual block on canvas ---
+        const canvasBlock = canvasBridgeRef.current.addContentBlock(
+          newItem.id,
+          args.content as string,
+          args.title as string | undefined
+        );
+        if (canvasBlock) {
+          loggerRef.current?.log("canvas:block-added", {
+            itemId: newItem.id,
+            y: canvasBlock.y,
+            height: canvasBlock.height,
+          });
+        }
+
         const currentCount = whiteboardRef.current.length + 1;
         client.sendToolResponse(id, name, {
           displayed: true,
@@ -610,6 +633,9 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
 
+        // --- Canvas bridge: remove visual block ---
+        canvasBridgeRef.current.removeBlock(itemId);
+
         const remaining = whiteboardRef.current.length - 1;
         client.sendToolResponse(id, name, {
           success: true,
@@ -673,6 +699,9 @@ export function useLiveSession(): UseLiveSessionReturn {
               : item
           )
         );
+
+        // --- Canvas bridge: add visual highlight ---
+        canvasBridgeRef.current.addHighlight(itemId, style);
 
         client.sendToolResponse(id, name, {
           success: true,
@@ -808,6 +837,10 @@ export function useLiveSession(): UseLiveSessionReturn {
       case "clear_whiteboard": {
         const count = whiteboardRef.current.length;
         setWhiteboard([]);
+
+        // --- Canvas bridge: clear AI blocks (preserve user drawings) ---
+        canvasBridgeRef.current.clearAllBlocks();
+
         client.sendToolResponse(id, name, {
           cleared: true,
           itemsRemoved: count,
@@ -858,9 +891,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       // -----------------------------------------------
       // Legacy tool name support (graceful migration)
-      // In case the AI still calls old tool names during
-      // the first few turns before the new system instruction
-      // fully takes effect.
       // -----------------------------------------------
       case "show_upload_ui": {
         showAttachmentButtonRef.current(
@@ -906,6 +936,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     volumeRef.current?.stop();
     volumeRef.current = null;
     turnCompleteRef.current = false;
+    snapshotEngineRef.current.pause();
   }, []);
 
   const reattachMic = useCallback(async (newClient: GeminiLiveClient) => {
@@ -924,6 +955,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       vol.start(audio.context, audio.micSourceNode, setMicLevelThrottled);
       volumeRef.current = vol;
     }
+
+    snapshotEngineRef.current.resume();
   }, [setMicLevelThrottled]);
 
   // -----------------------------------------------
@@ -1353,8 +1386,20 @@ export function useLiveSession(): UseLiveSessionReturn {
         vol.start(audio.context, audio.micSourceNode, setMicLevelThrottled);
         volumeRef.current = vol;
       }
+
+      // Start canvas snapshot engine
+      snapshotEngineRef.current.start(canvasBridgeRef.current, {
+        sendImage: (base64, mimeType, text) => {
+          hadUserInputSinceLastTurn.current = true;
+          clientRef.current?.sendImage(base64, mimeType, text);
+        },
+        queueContext: (text) => {
+          queueContextMessage(text);
+        },
+        isAiSpeaking: () => aiStateRef.current !== "idle",
+      });
     },
-    [handleEvent, installVisibilityReconnect, transitionToIdle, setMicLevelThrottled]
+    [handleEvent, installVisibilityReconnect, transitionToIdle, setMicLevelThrottled, queueContextMessage]
   );
 
   // --- Start session ---
@@ -1424,6 +1469,13 @@ export function useLiveSession(): UseLiveSessionReturn {
 
     setStatus("ended");
     setWhiteboard([]);
+
+    // Canvas bridge + snapshot cleanup
+    canvasBridgeRef.current.clearAll();
+    canvasBridgeRef.current.reset();
+    canvasBridgeRef.current.setHandle(null);
+    snapshotEngineRef.current.stop();
+
     isReconnectingRef.current = false;
     goAwayReconnectRef.current = false;
     turnCompleteRef.current = false;
@@ -1568,6 +1620,17 @@ export function useLiveSession(): UseLiveSessionReturn {
 
   // --- Attachment UI dismissal ---
   const dismissAttachmentUI = useCallback(() => hideAttachmentButtonRef.current(), []);
+
+  // --- Canvas handle ---
+  const setCanvasHandle = useCallback((handle: CanvasHandle | null) => {
+    canvasBridgeRef.current.setHandle(handle);
+    loggerRef.current?.log("canvas:handle-set", { connected: !!handle });
+  }, []);
+
+  // --- Canvas drawing activity (snapshot engine) ---
+  const onCanvasDrawingActivity = useCallback((elementCount: number) => {
+    snapshotEngineRef.current.onDrawingActivity(elementCount);
+  }, []);
 
   // -----------------------------------------------
   // Unified attachment handler (documents + images)
@@ -1840,6 +1903,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     logger: loggerRef.current,
     cameraActive,
     cameraStream,
+    canvasBridge: canvasBridgeRef.current,
     startSession,
     connectWithData,
     endSession,
@@ -1857,6 +1921,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     startCamera,
     stopCamera,
     toggleCamera,
+    setCanvasHandle,
+    onCanvasDrawingActivity,
   };
 }
 

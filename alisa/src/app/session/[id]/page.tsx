@@ -11,9 +11,9 @@ import {
   SessionControls,
   SessionHeader,
   SessionOverlay,
-  Whiteboard,
   CameraPreview,
 } from "@/components/session";
+import { InteractiveWhiteboard } from "@/components/session/whiteboard/InteractiveWhiteboard";
 import {
   X,
   Loader2,
@@ -153,14 +153,12 @@ export default function SessionPage() {
     session.documentUploadStatus === "converting" ||
     session.documentUploadStatus === "indexing";
 
-  // Whiteboard title with item count
-  const whiteboardTitle =
-    session.whiteboard.length > 0
-      ? `Whiteboard (${session.whiteboard.length})`
-      : "Whiteboard";
-
   return (
-    <div className="relative flex h-dvh flex-col overflow-hidden bg-white dark:bg-zinc-950">
+    /* overflow-clip prevents scrollIntoView from shifting the page */
+    <div
+      className="relative flex h-dvh flex-col bg-white dark:bg-zinc-950"
+      style={{ overflow: "clip" }}
+    >
       {/* Header */}
       <SessionHeader status={session.status} onBack={handleBack} />
 
@@ -187,8 +185,10 @@ export default function SessionPage() {
         {/* Voice area */}
         <div
           className={cn(
-            "flex flex-1 flex-col items-center justify-center gap-6 sm:gap-10 transition-all duration-500",
-            whiteboardVisible && "sm:flex-none sm:w-1/3 sm:min-w-[280px]"
+            "flex flex-col items-center justify-center gap-6 sm:gap-10 transition-all duration-500",
+            whiteboardVisible
+              ? "hidden sm:flex sm:flex-none sm:w-1/4 sm:min-w-[220px]"
+              : "flex-1"
           )}
         >
           <VoiceOrb
@@ -217,16 +217,19 @@ export default function SessionPage() {
           </div>
         </div>
 
-        {/* Desktop whiteboard */}
+        {/* ====== DESKTOP: Interactive Whiteboard (sm+) ====== */}
         {whiteboardVisible && (
           <div
             className={cn(
               "hidden sm:flex flex-1 flex-col border-l border-zinc-100 dark:border-zinc-800",
-              "animate-in slide-in-from-right-5 duration-300"
+              // NO slide-in-from-right transform — breaks Excalidraw mouse offset.
+              // Fade-in only is sufficient and avoids getBoundingClientRect issues.
+              "animate-in fade-in duration-300"
             )}
           >
-            <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
-              <h2 className="text-sm font-medium">{whiteboardTitle}</h2>
+            {/* Header bar */}
+            <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-2.5 dark:border-zinc-800 shrink-0">
+              <h2 className="text-sm font-medium">Whiteboard</h2>
               <div className="flex items-center gap-1">
                 {session.whiteboard.length > 0 && (
                   <button
@@ -246,18 +249,25 @@ export default function SessionPage() {
                 </button>
               </div>
             </div>
-            <div className="flex-1 overflow-auto p-4 sm:p-6">
-              <Whiteboard
+
+            {/* Interactive whiteboard body — overflow:clip prevents
+                scrollIntoView from bubbling up past the notes panel */}
+            <div className="flex-1 min-h-0" style={{ overflow: "clip" }}>
+              <InteractiveWhiteboard
                 items={session.whiteboard}
                 onRemoveItem={session.removeWhiteboardItem}
                 onInputChange={session.updateWhiteboardInput}
                 onEditContent={session.editWhiteboardContent}
+                onCanvasReady={(handle) => {
+                  session.setCanvasHandle(handle);
+                }}
+                onDrawingActivity={session.onCanvasDrawingActivity}
               />
             </div>
           </div>
         )}
 
-        {/* Mobile whiteboard bottom sheet */}
+        {/* ====== MOBILE: Whiteboard bottom sheet ====== */}
         {mobileWBOpen && (
           <div className="absolute inset-0 z-30 flex flex-col sm:hidden">
             <div
@@ -265,11 +275,12 @@ export default function SessionPage() {
               onClick={handleCloseWhiteboard}
             />
             <div
-              className="animate-in slide-in-from-bottom duration-300 rounded-t-2xl border-t border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
-              style={{ maxHeight: "70dvh" }}
+              className="animate-in fade-in duration-300 rounded-t-2xl border-t border-zinc-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+              style={{ maxHeight: "80dvh" }}
             >
-              <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
-                <h2 className="text-sm font-medium">{whiteboardTitle}</h2>
+              {/* Sheet header */}
+              <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800 shrink-0">
+                <h2 className="text-sm font-medium">Whiteboard</h2>
                 <div className="flex items-center gap-1">
                   {session.whiteboard.length > 0 && (
                     <button
@@ -288,12 +299,22 @@ export default function SessionPage() {
                   </button>
                 </div>
               </div>
-              <div className="overflow-auto p-4 sm:p-5" style={{ maxHeight: "calc(70dvh - 49px)" }}>
-                <Whiteboard
+
+              {/* Sheet body — InteractiveWhiteboard.
+                  overflow:clip prevents scrollIntoView from shifting
+                  the bottom sheet position */}
+              <div
+                style={{ height: "calc(80dvh - 49px)", overflow: "clip" }}
+              >
+                <InteractiveWhiteboard
                   items={session.whiteboard}
                   onRemoveItem={session.removeWhiteboardItem}
                   onInputChange={session.updateWhiteboardInput}
                   onEditContent={session.editWhiteboardContent}
+                  onCanvasReady={(handle) => {
+                    session.setCanvasHandle(handle);
+                  }}
+                  onDrawingActivity={session.onCanvasDrawingActivity}
                 />
               </div>
             </div>

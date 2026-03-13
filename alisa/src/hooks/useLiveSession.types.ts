@@ -2,6 +2,8 @@
 
 import type { SessionData } from "@/lib/session/store";
 import type { SessionLogger } from "@/lib/session/logger";
+import type { CanvasBridge } from "@/lib/canvas";
+import type { CanvasHandle } from "@/components/session/whiteboard/canvas";
 
 export type SessionStatus =
   | "idle"
@@ -73,6 +75,8 @@ export interface LiveSessionState {
   cameraActive: boolean;
   /** The raw MediaStream from the camera — feed to a <video> element for preview */
   cameraStream: MediaStream | null;
+  /** Canvas bridge instance for programmatic canvas control */
+  canvasBridge: CanvasBridge;
 }
 
 export interface LiveSessionActions {
@@ -103,6 +107,18 @@ export interface LiveSessionActions {
   stopCamera: () => void;
   /** Toggle camera on/off */
   toggleCamera: (facingMode?: "environment" | "user") => Promise<void>;
+  /**
+   * Connect the Excalidraw canvas handle so AI tool calls can
+   * place content blocks, highlights, and annotations directly
+   * onto the interactive canvas.
+   */
+  setCanvasHandle: (handle: CanvasHandle | null) => void;
+  /**
+   * Notify the snapshot engine that the user modified the canvas.
+   * Called by InteractiveWhiteboard's onChange handler.
+   * The engine debounces and rate-limits before capturing+sending.
+   */
+  onCanvasDrawingActivity: (elementCount: number) => void;
 }
 
 export type UseLiveSessionReturn = LiveSessionState & LiveSessionActions;

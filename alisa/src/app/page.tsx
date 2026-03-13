@@ -396,7 +396,12 @@ export default function Page() {
   const showCenterOrb = connected && !wbOpen;
 
   return (
-    <div className="relative flex min-h-dvh flex-col overflow-hidden">
+    /*
+     * overflow:clip (NOT overflow-hidden) prevents scrollIntoView
+     * inside the whiteboard from shifting the entire page layout.
+     * overflow:clip blocks both visual overflow AND programmatic scrolling.
+     */
+    <div className="relative flex min-h-dvh flex-col" style={{ overflow: "clip" }}>
       <VantaFog />
 
       {/* ====== LANDING LAYOUT — flex column that flows naturally ====== */}
@@ -566,6 +571,10 @@ export default function Page() {
             onClose={() => setWbOpenAndNotify(false)}
             onInputChange={session.updateWhiteboardInput}
             onEditContent={session.editWhiteboardContent}
+            onCanvasReady={(handle) => {
+              session.setCanvasHandle(handle);
+            }}
+            onDrawingActivity={session.onCanvasDrawingActivity}
           />
         </div>
       )}

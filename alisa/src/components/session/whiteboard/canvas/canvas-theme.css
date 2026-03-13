@@ -1,0 +1,83 @@
+/* src/components/session/whiteboard/canvas/canvas-theme.css
+ *
+ * Excalidraw CSS overrides to match ALISA's violet/glass aesthetic.
+ * Excalidraw exposes CSS custom properties for theming.
+ *
+ * Layout fix:
+ *   The .canvas-wrapper MUST have a definite size (100% of its parent)
+ *   with no CSS transforms that would affect getBoundingClientRect().
+ *   Excalidraw uses bounding rect to compute mouse → canvas coordinates.
+ *   Any transform (scale, translate, rotate) on this element or its
+ *   ancestors causes mouse offset bugs.
+ *   See: https://github.com/excalidraw/excalidraw/issues/7312
+ */
+
+/* ---- Wrapper: definite size, no transforms ---- */
+.canvas-wrapper {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  /* Excalidraw MUST fill this container. Explicit dimensions prevent
+     the canvas from collapsing to 0 in flex layouts. */
+  min-height: 0;
+  min-width: 0;
+  /* Absolutely no transforms — they break mouse offset calculation */
+  transform: none !important;
+}
+
+/* Excalidraw's own root container also needs to fill the wrapper */
+.canvas-wrapper .excalidraw-container {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.canvas-wrapper .excalidraw {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* ---- Primary accent → violet ---- */
+.canvas-wrapper .excalidraw {
+  --color-primary: #7c3aed;
+  --color-primary-darker: #6d28d9;
+  --color-primary-darkest: #5b21b6;
+  --color-primary-light: #a78bfa;
+  --color-primary-contrast-offset: #ede9fe;
+}
+
+/* ---- Softer Island (toolbar) containers ---- */
+.canvas-wrapper .excalidraw .Island {
+  border-radius: 14px !important;
+  border: 1px solid rgba(0, 0, 0, 0.06) !important;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06) !important;
+}
+
+/* ---- Use ALISA's font for UI elements ---- */
+.canvas-wrapper .excalidraw {
+  --ui-font: var(--font-sora, "system-ui"), system-ui, -apple-system, sans-serif;
+}
+
+/* ---- Subtle selection highlight ---- */
+.canvas-wrapper .excalidraw .selected-element {
+  outline-color: #7c3aed !important;
+}
+
+/* ---- Toolbar button active state ---- */
+.canvas-wrapper .excalidraw button[aria-checked="true"],
+.canvas-wrapper .excalidraw button.active {
+  background-color: #f5f3ff !important;
+  color: #7c3aed !important;
+}
+
+/* ---- Hide the "made with excalidraw" footer in the welcome screen ---- */
+.canvas-wrapper .excalidraw .welcome-screen-center__logo .excalidraw-logo {
+  display: none;
+}
+
+/* ---- Slightly tighter padding on mobile ---- */
+@media (max-width: 640px) {
+  .canvas-wrapper .excalidraw .Island {
+    border-radius: 10px !important;
+    padding: 4px !important;
+  }
+}
