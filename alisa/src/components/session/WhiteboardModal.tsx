@@ -2,17 +2,14 @@
 //
 // Centered modal-style whiteboard that floats over the fog background.
 //
-// Scroll fix:
-//   All intermediate containers use overflow:clip instead of overflow:hidden.
-//   overflow:hidden still allows programmatic scrolling (scrollIntoView can
-//   scroll an overflow:hidden element). overflow:clip does NOT — it blocks
-//   both visual overflow AND programmatic scroll.
-//   This prevents the Whiteboard's scrollIntoView from bubbling up and
-//   shifting the entire modal.
+// Default: notes-only mode (no canvas overhead).
+// A canvas toggle button in the header lets the user open
+// the side-by-side canvas + notes view.
 
 "use client";
 
-import { Trash2, X } from "lucide-react";
+import { useState } from "react";
+import { Trash2, X, Pencil } from "lucide-react";
 import { InteractiveWhiteboard } from "./whiteboard/InteractiveWhiteboard";
 import type { CanvasHandle } from "./whiteboard/canvas";
 import type { WhiteboardItem } from "@/hooks/useLiveSession.types";
@@ -39,18 +36,13 @@ export function WhiteboardModal({
   onCanvasReady,
   onDrawingActivity,
 }: WhiteboardModalProps) {
+  const [canvasOpen, setCanvasOpen] = useState(false);
+
   const title =
     items.length > 0 ? `Whiteboard (${items.length})` : "Whiteboard";
 
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center p-2 sm:p-6 md:p-5 pointer-events-none">
-      {/*
-       * Modal box:
-       * - NO zoom/scale transforms (breaks Excalidraw mouse offset)
-       * - overflow:clip (NOT overflow:hidden) on the modal shell so
-       *   scrollIntoView from deep inside the Whiteboard component
-       *   cannot scroll this container
-       */}
       <div
         className={cn(
           "relative flex h-full w-full flex-col",
@@ -63,6 +55,20 @@ export function WhiteboardModal({
         <div className="flex items-center justify-between border-b border-zinc-200/60 px-4 sm:px-5 py-3 sm:py-3.5 bg-white shrink-0">
           <h2 className="text-sm font-semibold text-zinc-700">{title}</h2>
           <div className="flex items-center gap-1">
+            {/* Canvas toggle */}
+            <button
+              onClick={() => setCanvasOpen((v) => !v)}
+              className={cn(
+                "rounded-lg p-1.5 transition-colors",
+                canvasOpen
+                  ? "bg-violet-50 text-violet-600 hover:bg-violet-100"
+                  : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600"
+              )}
+              title={canvasOpen ? "Hide canvas" : "Open canvas"}
+            >
+              <Pencil className="h-4 w-4" />
+            </button>
+
             {items.length > 0 && (
               <button
                 onClick={onClear}
@@ -82,14 +88,11 @@ export function WhiteboardModal({
           </div>
         </div>
 
-        {/*
-         * Body — overflow:clip here too.
-         * The ONLY scrollable element in the entire tree is the
-         * notes panel's overflow-y-auto div inside InteractiveWhiteboard.
-         */}
+        {/* Body */}
         <div className="flex-1 min-h-0" style={{ overflow: "clip" }}>
           <InteractiveWhiteboard
             items={items}
+            canvasOpen={canvasOpen}
             onRemoveItem={onRemoveItem}
             onInputChange={onInputChange}
             onEditContent={onEditContent}

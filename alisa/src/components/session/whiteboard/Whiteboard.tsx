@@ -2,6 +2,10 @@
 //
 // Flowing whiteboard that renders content like a notebook page.
 // Supports typing animation, interactive inputs, and user editing.
+//
+// preSeenIds: item IDs that were already rendered in a previous mount.
+// These skip the typing animation to prevent re-animation when the
+// parent layout changes (e.g. canvas toggle causing remount).
 
 "use client";
 
@@ -21,6 +25,8 @@ import { cn } from "@/lib/utils";
 
 interface WhiteboardProps {
   items: WhiteboardItem[];
+  /** Item IDs already seen/animated in a prior mount — skip animation for these. */
+  preSeenIds?: Set<string>;
   onRemoveItem?: (id: string) => void;
   onInputChange?: (itemId: string, inputId: string, value: string) => void;
   /** Called when user saves an edit to a section's raw content */
@@ -237,13 +243,18 @@ function StaticSection({
 
 export function Whiteboard({
   items,
+  preSeenIds,
   onRemoveItem,
   onInputChange,
   onEditContent,
 }: WhiteboardProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const [completedIds, setCompletedIds] = useState<Set<string>>(new Set());
+  // Initialize completedIds with preSeenIds so previously-rendered
+  // items are treated as already animated on mount.
+  const [completedIds, setCompletedIds] = useState<Set<string>>(
+    () => new Set(preSeenIds)
+  );
   const completedIdsRef = useRef(completedIds);
   const [editingId, setEditingId] = useState<string | null>(null);
 

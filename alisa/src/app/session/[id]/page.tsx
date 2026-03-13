@@ -21,6 +21,7 @@ import {
   AlertCircle,
   Paperclip,
   Trash2,
+  Pencil,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ATTACHMENT_ACCEPT } from "@/lib/constants";
@@ -46,6 +47,7 @@ export default function SessionPage() {
   const initRef = useRef(false);
   const [manualWhiteboard, setManualWhiteboard] = useState(false);
   const [mobileWBOpen, setMobileWBOpen] = useState(false);
+  const [canvasOpen, setCanvasOpen] = useState(false);
 
   // --- Consume pending session data and connect ---
   useEffect(() => {
@@ -154,7 +156,6 @@ export default function SessionPage() {
     session.documentUploadStatus === "indexing";
 
   return (
-    /* overflow-clip prevents scrollIntoView from shifting the page */
     <div
       className="relative flex h-dvh flex-col bg-white dark:bg-zinc-950"
       style={{ overflow: "clip" }}
@@ -222,8 +223,6 @@ export default function SessionPage() {
           <div
             className={cn(
               "hidden sm:flex flex-1 flex-col border-l border-zinc-100 dark:border-zinc-800",
-              // NO slide-in-from-right transform — breaks Excalidraw mouse offset.
-              // Fade-in only is sufficient and avoids getBoundingClientRect issues.
               "animate-in fade-in duration-300"
             )}
           >
@@ -231,6 +230,20 @@ export default function SessionPage() {
             <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-2.5 dark:border-zinc-800 shrink-0">
               <h2 className="text-sm font-medium">Whiteboard</h2>
               <div className="flex items-center gap-1">
+                {/* Canvas toggle */}
+                <button
+                  onClick={() => setCanvasOpen((v) => !v)}
+                  className={cn(
+                    "rounded-md p-1 transition-colors",
+                    canvasOpen
+                      ? "bg-violet-50 text-violet-600 hover:bg-violet-100 dark:bg-violet-500/10 dark:hover:bg-violet-500/20"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
+                  )}
+                  title={canvasOpen ? "Hide canvas" : "Open canvas"}
+                >
+                  <Pencil className="h-4 w-4" />
+                </button>
+
                 {session.whiteboard.length > 0 && (
                   <button
                     onClick={handleClearWhiteboard}
@@ -250,11 +263,11 @@ export default function SessionPage() {
               </div>
             </div>
 
-            {/* Interactive whiteboard body — overflow:clip prevents
-                scrollIntoView from bubbling up past the notes panel */}
+            {/* Interactive whiteboard body */}
             <div className="flex-1 min-h-0" style={{ overflow: "clip" }}>
               <InteractiveWhiteboard
                 items={session.whiteboard}
+                canvasOpen={canvasOpen}
                 onRemoveItem={session.removeWhiteboardItem}
                 onInputChange={session.updateWhiteboardInput}
                 onEditContent={session.editWhiteboardContent}
@@ -282,6 +295,20 @@ export default function SessionPage() {
               <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800 shrink-0">
                 <h2 className="text-sm font-medium">Whiteboard</h2>
                 <div className="flex items-center gap-1">
+                  {/* Canvas toggle */}
+                  <button
+                    onClick={() => setCanvasOpen((v) => !v)}
+                    className={cn(
+                      "rounded-md p-1 transition-colors",
+                      canvasOpen
+                        ? "bg-violet-50 text-violet-600 hover:bg-violet-100 dark:bg-violet-500/10"
+                        : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800"
+                    )}
+                    title={canvasOpen ? "Hide canvas" : "Open canvas"}
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+
                   {session.whiteboard.length > 0 && (
                     <button
                       onClick={handleClearWhiteboard}
@@ -300,14 +327,13 @@ export default function SessionPage() {
                 </div>
               </div>
 
-              {/* Sheet body — InteractiveWhiteboard.
-                  overflow:clip prevents scrollIntoView from shifting
-                  the bottom sheet position */}
+              {/* Sheet body */}
               <div
                 style={{ height: "calc(80dvh - 49px)", overflow: "clip" }}
               >
                 <InteractiveWhiteboard
                   items={session.whiteboard}
+                  canvasOpen={canvasOpen}
                   onRemoveItem={session.removeWhiteboardItem}
                   onInputChange={session.updateWhiteboardInput}
                   onEditContent={session.editWhiteboardContent}

@@ -1,25 +1,20 @@
 // src/components/session/whiteboard/InteractiveWhiteboard.tsx
 //
-// Combined interactive whiteboard: Excalidraw canvas + AI notes panel.
+// Combined interactive whiteboard: optional Excalidraw canvas + AI notes panel.
+//
+// Default mode: notes-only (full width, no canvas overhead).
+// When canvasOpen is true: side-by-side canvas + notes (desktop)
+// or tab-based canvas/notes (mobile).
 //
 // Scroll isolation fix:
 //   The Whiteboard component calls scrollIntoView() when AI adds content.
 //   By default, scrollIntoView scrolls ALL ancestor scrollable containers
-//   (including overflow-hidden ones — browsers can still programmatically
-//   scroll those). This caused the entire modal/layout to shift up.
-//
-//   Fix: Use overflow-clip (not overflow-hidden) on all intermediate
-//   containers. overflow-clip prevents BOTH visual overflow AND
-//   programmatic scrolling, so scrollIntoView stops at the notes
-//   panel's overflow-y-auto container.
-//   See: https://developer.mozilla.org/en-US/docs/Web/CSS/overflow#clip
-//
-//   Also: overscroll-behavior-y: contain on the notes scroll container
-//   prevents scroll chaining to parent containers.
+//   (including overflow-hidden ones). Fix: overflow-clip on all intermediate
+//   containers so scrollIntoView stops at the notes scroll container.
 
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Pencil,
   StickyNote,
@@ -38,6 +33,8 @@ import { cn } from "@/lib/utils";
 
 export interface InteractiveWhiteboardProps {
   items: WhiteboardItem[];
+  /** When true, show canvas + notes side by side. Default: notes only. */
+  canvasOpen?: boolean;
   onRemoveItem?: (id: string) => void;
   onInputChange?: (itemId: string, inputId: string, value: string) => void;
   onEditContent?: (itemId: string, newContent: string) => void;
@@ -54,6 +51,7 @@ type MobileTab = "canvas" | "notes";
 
 export function InteractiveWhiteboard({
   items,
+  canvasOpen = false,
   onRemoveItem,
   onInputChange,
   onEditContent,
@@ -64,7 +62,24 @@ export function InteractiveWhiteboard({
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
   const [mobileTab, setMobileTab] = useState<MobileTab>("canvas");
 
+  // Track item IDs that have been rendered at least once.
+  // When the Whiteboard remounts (e.g. canvas toggle), these IDs
+  // skip the typing animation so content doesn't re-animate.
+  const seenItemIds = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    for (const item of items) {
+      seenItemIds.current.add(item.id);
+    }
+  }, [items]);
+
   const canvasRef = useRef<CanvasHandle | null>(null);
+
+  // Reset mobile tab when canvas closes so next open starts on Draw
+  useEffect(() => {
+    if (!canvasOpen) {
+      setMobileTab("canvas");
+    }
+  }, [canvasOpen]);
 
   const handleCanvasReady = useCallback(
     (handle: CanvasHandle) => {
@@ -102,12 +117,36 @@ export function InteractiveWhiteboard({
 
   const hasNotes = items.length > 0;
 
+  // ==========================================================
+  // NOTES-ONLY MODE (canvasOpen = false, default)
+  // ==========================================================
+  if (!canvasOpen) {
+    return (
+      <div className="flex h-full w-full flex-col" style={{ overflow: "clip" }}>
+        <div
+          className="flex-1 min-h-0 overflow-y-auto p-4"
+          style={{ overscrollBehaviorY: "contain" }}
+        >
+          {hasNotes ? (
+            <Whiteboard
+              items={items}
+              preSeenIds={seenItemIds.current}
+              onRemoveItem={onRemoveItem}
+              onInputChange={onInputChange}
+              onEditContent={onEditContent}
+            />
+          ) : (
+            <EmptyNotesOnly />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ==========================================================
+  // CANVAS + NOTES MODE (canvasOpen = true)
+  // ==========================================================
   return (
-    /*
-     * ROOT: overflow-clip (NOT overflow-hidden).
-     * overflow-clip prevents scrollIntoView from programmatically
-     * scrolling this container. overflow-hidden would still allow it.
-     */
     <div className="flex h-full w-full flex-col" style={{ overflow: "clip" }}>
 
       {/* ====== MOBILE: Tab bar (below sm) ====== */}
@@ -158,7 +197,7 @@ export function InteractiveWhiteboard({
           />
         </div>
 
-        {/* Notes view — its own scroll context, isolated */}
+        {/* Notes view */}
         <div
           className={cn(
             "absolute inset-0 bg-white dark:bg-zinc-900",
@@ -172,12 +211,13 @@ export function InteractiveWhiteboard({
             {hasNotes ? (
               <Whiteboard
                 items={items}
+                preSeenIds={seenItemIds.current}
                 onRemoveItem={onRemoveItem}
                 onInputChange={onInputChange}
                 onEditContent={onEditContent}
               />
             ) : (
-              <EmptyNotes />
+              <EmptyNotesWithCanvas />
             )}
           </div>
         </div>
@@ -227,11 +267,7 @@ export function InteractiveWhiteboard({
           </button>
         </div>
 
-        {/*
-         * Notes panel — fixed width, overflow-clip on outer.
-         * The ONLY overflow-y-auto is on the inner scroll div.
-         * This ensures scrollIntoView stops at that div.
-         */}
+        {/* Notes panel */}
         <div
           className={cn(
             "flex flex-col border-l border-zinc-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 transition-all duration-300 shrink-0",
@@ -239,7 +275,7 @@ export function InteractiveWhiteboard({
           )}
           style={{ overflow: "clip" }}
         >
-          {/* Panel header — fixed at top */}
+          {/* Panel header */}
           <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-2.5 dark:border-zinc-800 shrink-0">
             <div className="flex items-center gap-2">
               <StickyNote className="h-3.5 w-3.5 text-violet-500" />
@@ -254,12 +290,7 @@ export function InteractiveWhiteboard({
             </div>
           </div>
 
-          {/*
-           * Panel body — THE scroll container.
-           * overscroll-behavior-y: contain prevents scroll chaining.
-           * This is the ONLY overflow-y-auto in the entire chain,
-           * so scrollIntoView targets this container exclusively.
-           */}
+          {/* Panel body */}
           <div
             className="flex-1 min-h-0 overflow-y-auto p-4"
             style={{ overscrollBehaviorY: "contain" }}
@@ -267,12 +298,13 @@ export function InteractiveWhiteboard({
             {hasNotes ? (
               <Whiteboard
                 items={items}
+                preSeenIds={seenItemIds.current}
                 onRemoveItem={onRemoveItem}
                 onInputChange={onInputChange}
                 onEditContent={onEditContent}
               />
             ) : (
-              <EmptyNotes />
+              <EmptyNotesWithCanvas />
             )}
           </div>
         </div>
@@ -282,10 +314,28 @@ export function InteractiveWhiteboard({
 }
 
 // -----------------------------------------------
-// Empty state
+// Empty states
 // -----------------------------------------------
 
-function EmptyNotes() {
+/** Empty state for notes-only mode (no canvas). */
+function EmptyNotesOnly() {
+  return (
+    <div className="flex h-full items-center justify-center">
+      <div className="flex flex-col items-center gap-2 text-center px-6">
+        <StickyNote className="h-8 w-8 text-zinc-200 dark:text-zinc-700" />
+        <p className="text-sm text-zinc-400 dark:text-zinc-500 italic">
+          ALISA&apos;s notes will appear here
+        </p>
+        <p className="text-xs text-zinc-300 dark:text-zinc-600">
+          Ask a question and she&apos;ll explain visually
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/** Empty state when canvas is open (side-by-side mode). */
+function EmptyNotesWithCanvas() {
   return (
     <div className="flex h-full items-center justify-center">
       <div className="flex flex-col items-center gap-2 text-center px-6">
