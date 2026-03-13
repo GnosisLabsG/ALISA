@@ -533,15 +533,18 @@ export default function Page() {
       </div>
 
       {/* ====== WHITEBOARD MODAL ====== */}
-      {connected && wbOpen && (
-        <WhiteboardModal
-          items={session.whiteboard}
-          onRemoveItem={session.removeWhiteboardItem}
-          onClear={session.clearWhiteboard}
-          onClose={() => setWbOpenAndNotify(false)}
-          onInputChange={session.updateWhiteboardInput}
-          onEditContent={session.editWhiteboardContent}
-        />
+      {/* Kept mounted while connected so animation/input state survives close/reopen */}
+      {connected && (
+        <div className={cn(!wbOpen && "hidden")}>
+          <WhiteboardModal
+            items={session.whiteboard}
+            onRemoveItem={session.removeWhiteboardItem}
+            onClear={session.clearWhiteboard}
+            onClose={() => setWbOpenAndNotify(false)}
+            onInputChange={session.updateWhiteboardInput}
+            onEditContent={session.editWhiteboardContent}
+          />
+        </div>
       )}
 
       {/* ====== DRAGGABLE ORB (when whiteboard is open) ====== */}

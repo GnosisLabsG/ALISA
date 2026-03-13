@@ -1374,6 +1374,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     });
 
     setStatus("ended");
+    setWhiteboard([]);
     isReconnectingRef.current = false;
     goAwayReconnectRef.current = false;
     turnCompleteRef.current = false;
