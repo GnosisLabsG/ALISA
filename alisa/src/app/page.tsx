@@ -243,12 +243,24 @@ export default function Page() {
     }
   }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
 
-  // Auto-close whiteboard when capabilities showcase opens
+  // When whiteboard opens while capabilities is showing, dismiss capabilities.
+  // The whiteboard takes over the center area — capabilities ring would block it.
+  // (Previously this was inverted: whiteboard was closed when capabilities was open,
+  // which fought against AI tool calls that open the whiteboard.)
   useEffect(() => {
     if (session.capabilitiesVisible && wbOpen) {
-      setWbOpenAndNotify(false);
+      session.dismissCapabilities();
     }
-  }, [session.capabilitiesVisible, wbOpen]);
+  }, [session.capabilitiesVisible, wbOpen, session.dismissCapabilities]);
+
+  // When the attachment UI becomes visible while capabilities is showing,
+  // dismiss capabilities. The attachment button appears near the orb and
+  // would be blocked by the capabilities ring backdrop.
+  useEffect(() => {
+    if (session.capabilitiesVisible && session.showAttachmentUI) {
+      session.dismissCapabilities();
+    }
+  }, [session.capabilitiesVisible, session.showAttachmentUI, session.dismissCapabilities]);
 
   // --- Wrapper: toggle whiteboard AND notify AI ---
   const setWbOpenAndNotify = useCallback(

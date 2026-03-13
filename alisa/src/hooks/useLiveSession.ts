@@ -576,6 +576,9 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       case "add_to_whiteboard": {
+        // Dismiss capabilities ring — whiteboard will take over the center area
+        setCapabilitiesVisible(false);
+
         const newItem: WhiteboardItem = {
           id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           contentType: "markdown",
@@ -888,6 +891,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       case "open_whiteboard": {
+        // Dismiss capabilities ring — whiteboard will take over the center area
+        setCapabilitiesVisible(false);
         whiteboardOpenRef.current = true;
         setWhiteboardShowRequested(true);
         client.sendToolResponse(id, name, {
@@ -914,6 +919,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       // Unified attachment UI
       // -----------------------------------------------
       case "show_attachment_ui": {
+        // Dismiss capabilities ring — attachment button appears near the orb
+        setCapabilitiesVisible(false);
         showAttachmentButtonRef.current(
           (args.message as string) || "Share a file or image"
         );
@@ -931,6 +938,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       // Legacy tool name support (graceful migration)
       // -----------------------------------------------
       case "show_upload_ui": {
+        // Dismiss capabilities ring (legacy tool name)
+        setCapabilitiesVisible(false);
         showAttachmentButtonRef.current(
           (args.message as string) || "Share a file or image"
         );
@@ -945,6 +954,8 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       case "show_camera_ui": {
+        // Dismiss capabilities ring (legacy tool name)
+        setCapabilitiesVisible(false);
         showAttachmentButtonRef.current(
           (args.message as string) || "Share a photo or image"
         );
