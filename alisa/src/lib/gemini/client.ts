@@ -519,21 +519,29 @@ export class GeminiLiveClient {
 
   /**
    * Send a context-only update to inject information into the conversation
-   * history without triggering a model response.
+   * history without triggering a model response or blocking voice input.
    *
-   * Uses a user turn with turnComplete: false so the model treats it as
-   * background context rather than a prompt requiring a response.
+   * Uses a two-step approach:
+   *   1. Send user turn with turnComplete: false (injects context, no response)
+   *   2. Immediately send turnComplete: true with no turns to release the turn
    *
-   * IMPORTANT: The previous implementation included a fabricated model turn
-   * with text (role: "model", text: "[acknowledged]"). This causes 1007
-   * INVALID_ARGUMENT crashes with native audio models because the model
-   * is configured for AUDIO-only output — a model turn containing text
-   * contradicts that configuration and the server rejects it.
+   * Why two steps:
+   *   - turnComplete: false alone BLOCKS all subsequent realtimeInput (audio/video)
+   *     from triggering responses — the model waits for turnComplete: true forever.
+   *   - turnComplete: true with a user turn TRIGGERS a model response (says "ok").
+   *   - The fake model turn approach (role: "model", text: "[acknowledged]")
+   *     CRASHES native audio models with 1007 INVALID_ARGUMENT because text
+   *     in a model turn contradicts the AUDIO-only response modality.
+   *
+   * The two-step approach injects context and immediately releases the turn,
+   * so voice interaction continues uninterrupted. The model may occasionally
+   * acknowledge the context briefly, but won't crash or block.
    */
   sendContextUpdate(text: string) {
     this.logger?.log("send:context", { preview: text.slice(0, 80) });
 
-    const msg: ClientContentMessage = {
+    // Step 1: Inject context without completing the turn
+    const contextMsg: ClientContentMessage = {
       clientContent: {
         turns: [
           { role: "user", parts: [{ text }] },
@@ -542,12 +550,22 @@ export class GeminiLiveClient {
       },
     };
 
+    // Step 2: Release the turn immediately so audio input isn't blocked
+    const releaseMsg: ClientContentMessage = {
+      clientContent: {
+        turns: [],
+        turnComplete: true,
+      },
+    };
+
     if (this.toolCallPending) {
-      this._pendingMessages.push(msg);
+      this._pendingMessages.push(contextMsg);
+      this._pendingMessages.push(releaseMsg);
       return;
     }
 
-    this.send(msg);
+    this.send(contextMsg);
+    this.send(releaseMsg);
   }
 
   sendToolResponse(
