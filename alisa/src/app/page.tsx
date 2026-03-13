@@ -19,6 +19,7 @@ import {
   DraggableOrb,
   DebugPanel,
   CameraPreview,
+  CapabilitiesRing,
 } from "@/components/session";
 import {
   X,
@@ -161,12 +162,50 @@ export default function Page() {
   const [wbOpen, setWbOpen] = useState(false);
   const prevWbCount = useRef(0);
 
+  // --- Orb position tracking for CapabilitiesRing ---
+  const orbRef = useRef<HTMLDivElement>(null);
+  const [orbCenter, setOrbCenter] = useState<{ x: number; y: number } | null>(null);
+
   // --- Derived statuses ---
   const connected =
     session.status === "connected" || session.status === "reconnecting";
   const ended = session.status === "ended";
   const errored = session.status === "error";
   const connecting = leaving && !connected && !ended && !errored;
+
+  const showCenterOrb = connected && !wbOpen;
+  const showCapabilities = connected && !wbOpen && session.capabilitiesVisible && orbCenter !== null;
+
+  // Track orb center position via ResizeObserver + resize listener
+  useEffect(() => {
+    const el = orbRef.current;
+    if (!el || !connected) {
+      setOrbCenter(null);
+      return;
+    }
+
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      setOrbCenter({
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      });
+    };
+
+    // Initial measurement
+    update();
+
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update);
+
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update);
+    };
+  }, [connected]);
 
   // Track if we were ever connected
   useEffect(() => {
@@ -203,6 +242,13 @@ export default function Page() {
       session.clearWhiteboardShowRequest();
     }
   }, [session.whiteboardShowRequested, session.clearWhiteboardShowRequest]);
+
+  // Auto-close whiteboard when capabilities showcase opens
+  useEffect(() => {
+    if (session.capabilitiesVisible && wbOpen) {
+      setWbOpenAndNotify(false);
+    }
+  }, [session.capabilitiesVisible, wbOpen]);
 
   // --- Wrapper: toggle whiteboard AND notify AI ---
   const setWbOpenAndNotify = useCallback(
@@ -393,13 +439,11 @@ export default function Page() {
 
   // --- Derived UI ---
   const btnState: StartButtonState = connecting ? "starting" : "idle";
-  const showCenterOrb = connected && !wbOpen;
 
   return (
     /*
      * overflow:clip (NOT overflow-hidden) prevents scrollIntoView
      * inside the whiteboard from shifting the entire page layout.
-     * overflow:clip blocks both visual overflow AND programmatic scrolling.
      */
     <div className="relative flex min-h-dvh flex-col" style={{ overflow: "clip" }}>
       <VantaFog />
@@ -411,7 +455,7 @@ export default function Page() {
           connected && "justify-center"
         )}
       >
-        {/* ====== HEADING — natural flow, shrinks on short screens ====== */}
+        {/* ====== HEADING ====== */}
         <div
           className={cn(
             "shrink-0 px-4 text-center",
@@ -451,7 +495,9 @@ export default function Page() {
               />
             </div>
 
+            {/* Orb wrapper — ref used to track center position for CapabilitiesRing */}
             <div
+              ref={orbRef}
               className={cn(
                 "transition-all duration-500",
                 !connected && "opacity-0 scale-90 pointer-events-none"
@@ -464,12 +510,12 @@ export default function Page() {
             </div>
           </div>
 
-          {/* Session controls — fade in below orb */}
+          {/* Session controls — hidden when capabilities ring is visible */}
           <div
             className={cn(
               "mt-10 sm:mt-13 flex flex-col items-center gap-3 sm:gap-4",
               "transition-all duration-300 delay-150",
-              showCenterOrb
+              showCenterOrb && !showCapabilities
                 ? "opacity-100 translate-y-0"
                 : "opacity-0 translate-y-4 pointer-events-none"
             )}
@@ -500,7 +546,6 @@ export default function Page() {
                 )}
               </button>
 
-              {/* Camera toggle button */}
               <button
                 onClick={() => session.toggleCamera()}
                 className={cn(
@@ -529,7 +574,7 @@ export default function Page() {
           </div>
         </div>
 
-        {/* ====== STUDY MATERIALS — natural flow at bottom ====== */}
+        {/* ====== STUDY MATERIALS ====== */}
         <div
           className={cn(
             "shrink-0 w-full",
@@ -539,7 +584,6 @@ export default function Page() {
             leaving && "translate-y-full opacity-0 pointer-events-none"
           )}
         >
-          {/* Divider label */}
           <div className="flex w-full max-w-md items-center gap-4">
             <div className="h-px flex-1 bg-zinc-700/30" />
             <span className="text-[10px] sm:text-xs font-medium uppercase tracking-wider text-zinc-700">
@@ -560,6 +604,22 @@ export default function Page() {
           />
         </div>
       </div>
+
+      {/* ====== CAPABILITIES SHOWCASE (positioned at orb center) ====== */}
+      {showCapabilities && orbCenter && (
+        <CapabilitiesRing
+          orbCenter={orbCenter}
+          onDismiss={session.dismissCapabilities}
+          onOpenWhiteboard={() => {
+            session.dismissCapabilities();
+            setWbOpenAndNotify(true);
+          }}
+          onToggleCamera={() => {
+            session.dismissCapabilities();
+            session.toggleCamera();
+          }}
+        />
+      )}
 
       {/* ====== WHITEBOARD MODAL ====== */}
       {connected && (

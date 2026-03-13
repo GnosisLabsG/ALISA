@@ -77,6 +77,8 @@ export interface LiveSessionState {
   cameraStream: MediaStream | null;
   /** Canvas bridge instance for programmatic canvas control */
   canvasBridge: CanvasBridge;
+  /** Whether the capabilities showcase ring is visible around the orb */
+  capabilitiesVisible: boolean;
 }
 
 export interface LiveSessionActions {
@@ -119,6 +121,8 @@ export interface LiveSessionActions {
    * The engine debounces and rate-limits before capturing+sending.
    */
   onCanvasDrawingActivity: (elementCount: number) => void;
+  /** Dismiss the capabilities showcase ring */
+  dismissCapabilities: () => void;
 }
 
 export type UseLiveSessionReturn = LiveSessionState & LiveSessionActions;

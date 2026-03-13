@@ -335,6 +335,29 @@ export const SESSION_TOOLS: Tool[] = [
           required: [],
         },
       },
+
+      // -----------------------------------------------
+      // Capabilities showcase
+      // -----------------------------------------------
+      {
+        name: "show_capabilities",
+        behavior: "NON_BLOCKING",
+        description:
+          "Show the student a visual overview of your capabilities as interactive buttons " +
+          "around the voice orb. Use this when the student asks what you can do, what your " +
+          "features are, what tools you have, or anything like 'what are you capable of?', " +
+          "'what can you help me with?', 'show me what you can do', etc.\n\n" +
+          "The capabilities shown include: whiteboard explanations, knowledge base search, " +
+          "file/image attachments, live camera, interactive exercises, and diagrams.\n\n" +
+          "Each button is interactive — the student can tap one to activate that feature directly.\n\n" +
+          "You should also mention this option in your initial greeting so the student knows " +
+          "they can ask about your capabilities at any time.",
+        parameters: {
+          type: "OBJECT",
+          properties: {},
+          required: [],
+        },
+      },
     ],
   },
 ];
@@ -357,9 +380,11 @@ export const NON_BLOCKING_TOOLS = new Set([
   "highlight_whiteboard",
   "show_attachment_ui",
   "hide_attachment_ui",
+  "show_capabilities",
 ]);
 
 /** Tools that should use WHEN_IDLE scheduling instead of SILENT */
 export const WHEN_IDLE_TOOLS = new Set([
   "show_attachment_ui",
+  "show_capabilities",
 ]);

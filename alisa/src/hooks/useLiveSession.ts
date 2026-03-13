@@ -31,6 +31,7 @@
 //     auto-routed by file type
 //   - Interactive canvas: CanvasBridge places AI content on Excalidraw canvas,
 //     CanvasSnapshotEngine captures user drawings and sends to Gemini
+//   - Capabilities showcase: show_capabilities tool triggers visual ring
 //
 // Performance features:
 //   - Deduped aiState: only triggers React re-render on actual change
@@ -201,6 +202,9 @@ export function useLiveSession(): UseLiveSessionReturn {
   // Camera state
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+
+  // Capabilities showcase
+  const [capabilitiesVisible, setCapabilitiesVisible] = useState(false);
 
   // --- Refs ---
   const clientRef = useRef<GeminiLiveClient | null>(null);
@@ -552,7 +556,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         setWhiteboard((prev) => [...prev, newItem]);
         whiteboardOpenRef.current = true;
 
-        // --- Canvas bridge: place visual block on canvas ---
         const canvasBlock = canvasBridgeRef.current.addContentBlock(
           newItem.id,
           args.content as string,
@@ -632,8 +635,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
-
-        // --- Canvas bridge: remove visual block ---
         canvasBridgeRef.current.removeBlock(itemId);
 
         const remaining = whiteboardRef.current.length - 1;
@@ -700,7 +701,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           )
         );
 
-        // --- Canvas bridge: add visual highlight ---
         canvasBridgeRef.current.addHighlight(itemId, style);
 
         client.sendToolResponse(id, name, {
@@ -837,8 +837,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       case "clear_whiteboard": {
         const count = whiteboardRef.current.length;
         setWhiteboard([]);
-
-        // --- Canvas bridge: clear AI blocks (preserve user drawings) ---
         canvasBridgeRef.current.clearAllBlocks();
 
         client.sendToolResponse(id, name, {
@@ -869,6 +867,15 @@ export function useLiveSession(): UseLiveSessionReturn {
               ? `Whiteboard panel opened with ${whiteboardRef.current.length} existing item(s).`
               : "Whiteboard panel opened. It is currently empty.",
         }, scheduling);
+        break;
+      }
+
+      // -----------------------------------------------
+      // Capabilities showcase
+      // -----------------------------------------------
+      case "show_capabilities": {
+        setCapabilitiesVisible(true);
+        client.sendToolResponse(id, name, { displayed: true }, scheduling);
         break;
       }
 
@@ -1103,7 +1110,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       } else {
         loggerRef.current?.log("reconnect:fresh-greet");
         newClient.sendText(
-          "[SYSTEM: Session reconnected. Greet the student briefly and let them know you're ready to continue.]"
+          "[SYSTEM: Session reconnected. Greet the student briefly and let them know you're ready to continue. Remind them they can ask what you can do at any time.]"
         );
         await waitForTurnComplete(newClient, 15000);
       }
@@ -1370,7 +1377,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       installVisibilityReconnect();
 
       client.sendText(
-        "[SYSTEM: Session started. Greet the student briefly and let them know you're ready to help.]"
+        "[SYSTEM: Session started. Greet the student warmly and briefly. Let them know you're ready to help. Also mention that if they want to see what you're capable of, they can just ask — e.g. 'what can you do?' — and you'll show them your features visually.]"
       );
       await waitForTurnComplete(client, 15000);
 
@@ -1387,7 +1394,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         volumeRef.current = vol;
       }
 
-      // Start canvas snapshot engine
       snapshotEngineRef.current.start(canvasBridgeRef.current, {
         sendImage: (base64, mimeType, text) => {
           hadUserInputSinceLastTurn.current = true;
@@ -1402,7 +1408,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     [handleEvent, installVisibilityReconnect, transitionToIdle, setMicLevelThrottled, queueContextMessage]
   );
 
-  // --- Start session ---
   const startSession = useCallback(
     async (config: SessionConfig) => {
       try {
@@ -1440,7 +1445,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     [connectToGemini]
   );
 
-  // --- Connect with pre-fetched data ---
   const connectWithData = useCallback(
     async (data: SessionData) => {
       try {
@@ -1460,7 +1464,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     [connectToGemini]
   );
 
-  // --- End session ---
   const endSession = useCallback(() => {
     loggerRef.current?.log("session:end", {
       durationMs: loggerRef.current?.elapsed,
@@ -1470,7 +1473,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     setStatus("ended");
     setWhiteboard([]);
 
-    // Canvas bridge + snapshot cleanup
     canvasBridgeRef.current.clearAll();
     canvasBridgeRef.current.reset();
     canvasBridgeRef.current.setHandle(null);
@@ -1495,7 +1497,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     audioRef.current?.destroy();
     clientRef.current?.disconnect();
 
-    // Stop camera
     cameraRef.current?.stop();
     cameraRef.current = null;
     cameraGatedRef.current = false;
@@ -1510,6 +1511,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     setMicLevel(0);
     lastMicLevelRef.current = 0;
     hideAttachmentButtonRef.current();
+    setCapabilitiesVisible(false);
 
     if (visibilityHandlerRef.current) {
       document.removeEventListener("visibilitychange", visibilityHandlerRef.current);
@@ -1533,7 +1535,6 @@ export function useLiveSession(): UseLiveSessionReturn {
     clientRef.current?.sendText(text);
   }, []);
 
-  // --- Whiteboard actions ---
   const removeWhiteboardItem = useCallback((itemId: string) => {
     setWhiteboard((prev) => prev.filter((item) => item.id !== itemId));
   }, []);
@@ -1555,8 +1556,8 @@ export function useLiveSession(): UseLiveSessionReturn {
     if (statusRef.current === "connected") {
       queueContextMessage(
         open
-          ? "[WHITEBOARD_STATE: OPENED] The student manually opened the whiteboard panel."
-          : "[WHITEBOARD_STATE: CLOSED] The student manually closed the whiteboard panel."
+          ? "[WHITEBOARD_STATE: OPENED] Internal context only — do NOT acknowledge or mention this to the student."
+          : "[WHITEBOARD_STATE: CLOSED] Internal context only — do NOT acknowledge or mention this to the student."
       );
     }
   }, [queueContextMessage]);
@@ -1618,16 +1619,15 @@ export function useLiveSession(): UseLiveSessionReturn {
     [queueContextMessage]
   );
 
-  // --- Attachment UI dismissal ---
   const dismissAttachmentUI = useCallback(() => hideAttachmentButtonRef.current(), []);
 
-  // --- Canvas handle ---
+  const dismissCapabilities = useCallback(() => setCapabilitiesVisible(false), []);
+
   const setCanvasHandle = useCallback((handle: CanvasHandle | null) => {
     canvasBridgeRef.current.setHandle(handle);
     loggerRef.current?.log("canvas:handle-set", { connected: !!handle });
   }, []);
 
-  // --- Canvas drawing activity (snapshot engine) ---
   const onCanvasDrawingActivity = useCallback((elementCount: number) => {
     snapshotEngineRef.current.onDrawingActivity(elementCount);
   }, []);
@@ -1637,18 +1637,15 @@ export function useLiveSession(): UseLiveSessionReturn {
   // -----------------------------------------------
 
   const handleAttachment = useCallback(async (file: File) => {
-    // Dismiss the attachment button immediately
     hideAttachmentButtonRef.current();
 
     if (isImageFile(file)) {
-      // --- IMAGE PATH: read as base64, send directly to Gemini ---
       loggerRef.current?.log("attachment:image-start", {
         fileName: file.name,
         size: file.size,
         mimeType: file.type,
       });
 
-      // Validate image size
       if (file.size > MAX_IMAGE_SIZE_MB * 1024 * 1024) {
         loggerRef.current?.log("attachment:image-too-large", {
           fileName: file.name,
@@ -1661,16 +1658,13 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       try {
-        // Show brief "sending" state
         setDocumentUploadStatus("uploading");
         setDocumentUploadError(null);
 
-        // Read file as base64
         const base64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => {
             const result = reader.result as string;
-            // Strip the data:image/...;base64, prefix
             const b64 = result.split(",")[1];
             resolve(b64);
           };
@@ -1678,7 +1672,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           reader.readAsDataURL(file);
         });
 
-        // Send to Gemini via the existing sendImage method
         hadUserInputSinceLastTurn.current = true;
         clientRef.current?.sendImage(
           base64,
@@ -1691,12 +1684,10 @@ export function useLiveSession(): UseLiveSessionReturn {
           mimeType: file.type,
         });
 
-        // Notify AI via context
         queueContextMessage(
           `[ATTACHMENT: IMAGE_SENT] The student shared an image: "${file.name}". You should be able to see it now — respond naturally about what you see.`
         );
 
-        // Show brief success toast
         setDocumentUploadStatus("done");
         setTimeout(() => setDocumentUploadStatus(null), 2000);
       } catch (err) {
@@ -1709,7 +1700,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         setDocumentUploadError(msg);
       }
     } else if (isDocumentFile(file)) {
-      // --- DOCUMENT PATH: existing RAG pipeline ---
       setDocumentUploadStatus("uploading");
       setDocumentUploadError(null);
 
@@ -1781,7 +1771,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         );
       }
     } else {
-      // Unsupported file type
       loggerRef.current?.log("attachment:unsupported", {
         fileName: file.name,
         mimeType: file.type,
@@ -1799,7 +1788,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, []);
 
   // -----------------------------------------------
-  // Live camera — start / stop / toggle
+  // Live camera
   // -----------------------------------------------
 
   const startCamera = useCallback(
@@ -1904,6 +1893,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     cameraActive,
     cameraStream,
     canvasBridge: canvasBridgeRef.current,
+    capabilitiesVisible,
     startSession,
     connectWithData,
     endSession,
@@ -1923,6 +1913,7 @@ export function useLiveSession(): UseLiveSessionReturn {
     toggleCamera,
     setCanvasHandle,
     onCanvasDrawingActivity,
+    dismissCapabilities,
   };
 }
 

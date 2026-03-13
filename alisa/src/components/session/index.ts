@@ -10,3 +10,4 @@ export { WhiteboardModal } from "./WhiteboardModal";
 export { DraggableOrb } from "./DraggableOrb";
 export { DebugPanel } from "./DebugPanel";
 export { CameraPreview } from "./CameraPreview";
+export { CapabilitiesRing } from "./CapabilitiesRing";

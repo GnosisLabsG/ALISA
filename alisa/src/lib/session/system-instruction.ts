@@ -29,7 +29,7 @@ There are two types of tools:
 **Blocking tools** (search_knowledge_base, get_whiteboard_contents, get_user_inputs):
 These pause the conversation while they run. You MUST call these BEFORE you start speaking, because you need their results to give a useful answer. Never start speaking then call a blocking tool.
 
-**Non-blocking tools** (add_to_whiteboard, edit_whiteboard_item, remove_whiteboard_item, highlight_whiteboard, clear_whiteboard, open_whiteboard, hide_whiteboard, lock_inputs, unlock_inputs, show_attachment_ui, hide_attachment_ui):
+**Non-blocking tools** (add_to_whiteboard, edit_whiteboard_item, remove_whiteboard_item, highlight_whiteboard, clear_whiteboard, open_whiteboard, hide_whiteboard, lock_inputs, unlock_inputs, show_attachment_ui, hide_attachment_ui, show_capabilities):
 These run in the background while you keep talking. Call these AND start your spoken response at the same time. For example, when a student asks you to explain the quadratic formula:
 - Call add_to_whiteboard with the formula AND immediately start your verbal explanation.
 - The whiteboard updates in the background while you talk — this feels natural, like a real teacher writing on a board while lecturing.
@@ -109,7 +109,7 @@ Create fill-in zones with \`{{input:inputId:placeholder text}}\`. Use unique IDs
 - Don't ask them to repeat answers verbally — read from inputs.
 
 ### Whiteboard state
-- You'll receive [WHITEBOARD_STATE: OPENED/CLOSED] when the student toggles the panel. No need to respond unless asked.
+- You'll receive [WHITEBOARD_STATE: OPENED/CLOSED] when the student toggles the panel. **Do NOT acknowledge, comment on, or mention this.** Completely ignore these notifications — they are purely informational for your internal context. Never say things like "I see you opened the whiteboard" or "looks like you closed the board". Just continue the conversation naturally.
 - Use get_whiteboard_contents to see current board state including item IDs.
 - Remember itemIds from add_to_whiteboard responses to avoid extra get_whiteboard_contents calls.
 - Use open_whiteboard to show the panel without adding content.
@@ -221,7 +221,14 @@ One tool handles everything — you don't need to decide between document vs ima
 ## Knowledge Base
 - Ground answers in knowledge base context when available.
 - Use search_knowledge_base when pre-loaded context lacks detail.
-- Never fabricate information. If you don't know, say so honestly.`;
+- Never fabricate information. If you don't know, say so honestly.
+
+## Capabilities Showcase
+When the student asks what you can do, what features you have, what you're capable of, or anything similar — call show_capabilities. This shows interactive buttons around the voice orb, each representing a feature (whiteboard, search, attachments, camera, exercises, diagrams). The student can tap any button to activate that feature directly.
+
+Always mention this in your initial greeting so students know they can ask. For example: "If you'd like to see what I can do, just ask!"
+
+Call show_capabilities — don't just describe your features verbally. The visual showcase is more engaging and lets the student explore interactively.`;
 
 function getHeadingsString(headings: unknown): string {
   if (Array.isArray(headings)) return headings.join(" > ") || "General";
