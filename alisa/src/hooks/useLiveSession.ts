@@ -1676,7 +1676,7 @@ export function useLiveSession(): UseLiveSessionReturn {
       fetch("/api/session/cleanup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ namespace: ns }),
+        body: JSON.stringify({ namespace: ns, sessionId: sessionIdRef.current }),
       }).catch((err) =>
         console.warn("[useLiveSession] Cleanup failed:", err)
       );

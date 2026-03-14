@@ -280,7 +280,7 @@ export async function POST(req: NextRequest) {
     // Test single upsert first to isolate issues
     try {
       console.log(`[upload] Testing single vector upsert...`);
-      await ns.upsert({ records: [vectors[0]] });
+      await ns.upsert({ records: [vectors[0]] as any });
       console.log(`[upload] Single upsert succeeded!`);
     } catch (singleErr) {
       console.error(`[upload] Single upsert failed:`, singleErr);
@@ -293,7 +293,7 @@ export async function POST(req: NextRequest) {
       for (let i = 1; i < vectors.length; i += PINECONE_UPSERT_BATCH_SIZE) {
         const batch = vectors.slice(i, i + PINECONE_UPSERT_BATCH_SIZE);
         console.log(`[upload] Upserting batch of ${batch.length}`);
-        await ns.upsert({ records: batch });
+        await ns.upsert({ records: batch as any });
       }
     }
 

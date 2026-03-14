@@ -2,9 +2,12 @@
 //
 // Generates a fresh ephemeral token for session resumption.
 // Called when the current token is about to expire (~every 10 min).
+//
+// Uses the shared Google GenAI SDK client for token generation.
 
 import { NextRequest, NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
+import { Modality } from "@google/genai";
+import { getGenAI } from "@/lib/genai";
 import { GEMINI_MODEL } from "@/lib/constants";
 
 export async function POST(req: NextRequest) {
@@ -18,13 +21,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const genai = new GoogleGenAI({ apiKey: process.env.GOOGLE_API_KEY! });
+    const ai = getGenAI();
 
     const now = new Date();
     const expireTime = new Date(now.getTime() + 30 * 60 * 1000);
     const newSessionExpireTime = new Date(now.getTime() + 2 * 60 * 1000);
 
-    const tokenResponse = await genai.authTokens.create({
+    const tokenResponse = await ai.authTokens.create({
       config: {
         uses: 1,
         expireTime: expireTime.toISOString(),
@@ -34,7 +37,7 @@ export async function POST(req: NextRequest) {
           config: {
             sessionResumption: {},
             temperature: 0.7,
-            responseModalities: ["AUDIO"],
+            responseModalities: [Modality.AUDIO],
           },
         },
         httpOptions: { apiVersion: "v1alpha" },

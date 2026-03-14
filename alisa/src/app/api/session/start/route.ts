@@ -1,15 +1,19 @@
 // src/app/api/session/start/route.ts
 //
 // Creates a new live learning session:
-// 1. Queries Pinecone for broad context from selected documents
-// 2. Builds system instruction with RAG chunks
-// 3. Returns API key + config the client needs to connect
+// 1. Validates model availability via Google GenAI SDK
+// 2. Queries Pinecone for broad context from selected documents
+// 3. Builds system instruction with RAG chunks
+// 4. Generates Live API session config using SDK types
+// 5. Returns config the client needs to connect
 //
-// Note: Ephemeral tokens require a paid Gemini plan.
-// For free-tier, we pass the API key through the server route
-// so it's never hardcoded in client code.
+// Uses the Google GenAI SDK (@google/genai) for model validation
+// and session configuration. The client then connects to the
+// Gemini Live API via the official WebSocket protocol for
+// real-time audio/video streaming.
 
 import { NextRequest, NextResponse } from "next/server";
+import { getGenAI } from "@/lib/genai";
 import { queryPinecone } from "@/lib/pinecone";
 import { embedText } from "@/lib/embeddings";
 import { buildSystemInstruction } from "@/lib/session/system-instruction";
@@ -35,16 +39,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const apiKey = process.env.GOOGLE_API_KEY;
-    if (!apiKey) {
+    // ------------------------------------------------
+    // Step 1: Initialize GenAI SDK and validate model
+    // ------------------------------------------------
+    const ai = getGenAI();
+
+    // Validate the model exists and is accessible via the SDK.
+    // This catches misconfigured API keys or unavailable models
+    // before the client attempts a WebSocket connection.
+    try {
+      const modelInfo = await ai.models.get({
+        model: `models/${GEMINI_MODEL}`,
+      });
+      console.log(
+        `[session/start] Model validated via GenAI SDK: ${modelInfo.name}, ` +
+          `inputTokenLimit: ${modelInfo.inputTokenLimit}`
+      );
+    } catch (modelErr) {
+      console.error("[session/start] Model validation failed:", modelErr);
       return NextResponse.json(
-        { error: "GOOGLE_API_KEY is not configured" },
+        {
+          error: `Model "${GEMINI_MODEL}" is not available. Check your API key and model access.`,
+        },
         { status: 500 }
       );
     }
 
     // ------------------------------------------------
-    // Step 1: Fetch broad context from Pinecone
+    // Step 2: Fetch broad context from Pinecone
     // ------------------------------------------------
     let preloadedChunks: Awaited<ReturnType<typeof queryPinecone>> = [];
 
@@ -68,14 +90,18 @@ export async function POST(req: NextRequest) {
     }
 
     // ------------------------------------------------
-    // Step 2: Build system instruction
+    // Step 3: Build system instruction
     // ------------------------------------------------
     const systemInstruction = buildSystemInstruction(preloadedChunks);
 
     // ------------------------------------------------
-    // Step 3: Return session config
+    // Step 4: Return session config
+    // The client uses this config to connect to the
+    // Gemini Live API via the official WebSocket protocol.
     // ------------------------------------------------
-    console.log(`[session/start] Session ${sessionId} created`);
+    const apiKey = process.env.GOOGLE_API_KEY!;
+
+    console.log(`[session/start] Session ${sessionId} created (model: ${GEMINI_MODEL})`);
 
     return NextResponse.json({
       sessionId,

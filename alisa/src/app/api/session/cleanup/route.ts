@@ -1,14 +1,16 @@
 // src/app/api/session/cleanup/route.ts
 //
-// Deletes all vectors in a session's Pinecone namespace.
+// Deletes all vectors in a session's Pinecone namespace and
+// cleans up uploaded files from Google Cloud Storage.
 // Called when a session ends to avoid data leaking across sessions.
 
 import { NextRequest, NextResponse } from "next/server";
 import { deleteNamespace } from "@/lib/pinecone";
+import { deleteSessionFiles } from "@/lib/gcs";
 
 export async function POST(req: NextRequest) {
   try {
-    const { namespace } = await req.json();
+    const { namespace, sessionId } = await req.json();
 
     if (!namespace) {
       return NextResponse.json(
@@ -25,7 +27,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Delete Pinecone vectors
     await deleteNamespace(namespace);
+
+    // Delete uploaded files from Google Cloud Storage
+    if (sessionId) {
+      try {
+        await deleteSessionFiles(sessionId);
+      } catch (gcsErr) {
+        // Non-fatal: log but don't fail the request
+        console.warn("[session/cleanup] GCS cleanup failed:", gcsErr);
+      }
+    }
 
     return NextResponse.json({ deleted: true, namespace });
   } catch (error) {

@@ -1,0 +1,31 @@
+# Dependencies (reinstalled in Docker)
+node_modules
+
+# Next.js build output (rebuilt in Docker)
+.next
+
+# Git
+.git
+.gitignore
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# Environment files (secrets passed via Cloud Run env vars, not baked into image)
+.env
+.env.*
+.env.local
+
+# Docker
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# Docs / misc
+README.md
+LICENSE
+*.md
+!src/**/*.md

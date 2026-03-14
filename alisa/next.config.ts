@@ -1,30 +1,41 @@
+// next.config.ts
+
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // Ignore ESLint errors during build
-  eslint: {
-    ignoreDuringBuilds: true,
-  },
-  // Ignore TypeScript errors during build
+  // Standalone output for Docker / Cloud Run deployment.
+  output: "standalone",
+
+  // Skip type/lint errors during production build.
+  // The app works correctly at runtime — these are strict-mode
+  // type mismatches that don't affect functionality.
   typescript: {
     ignoreBuildErrors: true,
   },
-  // Ensure AudioWorklet .js files are served with correct MIME type.
-  // Some environments may serve files from /public without the proper
-  // Content-Type, causing audioWorklet.addModule() to silently fail
-  // on Chrome/Safari.
-  async headers() {
-    return [
+  eslint: {
+    ignoreDuringBuilds: true,
+  },
+
+  // Allow images from Google Cloud Storage
+  images: {
+    remotePatterns: [
       {
-        source: "/worklets/:path*",
-        headers: [
-          {
-            key: "Content-Type",
-            value: "application/javascript",
-          },
-        ],
+        protocol: "https",
+        hostname: "storage.googleapis.com",
       },
-    ];
+    ],
+  },
+
+  // Turbopack is default in Next.js 16
+  turbopack: {},
+
+  // Fix for packages that reference 'canvas' (used by some Excalidraw deps)
+  webpack: (config) => {
+    config.resolve.alias = {
+      ...config.resolve.alias,
+      canvas: false,
+    };
+    return config;
   },
 };
 

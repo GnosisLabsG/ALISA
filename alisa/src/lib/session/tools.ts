@@ -2,6 +2,10 @@
 //
 // Function declarations for the Gemini Live session.
 //
+// Tool definitions follow the Google GenAI SDK's FunctionDeclaration schema
+// and are passed to the Live API setup message. See:
+// https://ai.google.dev/gemini-api/docs/live-api/tools
+//
 // Tools marked with behavior: "NON_BLOCKING" execute asynchronously —
 // the AI continues speaking while the tool runs in the background.
 // The `scheduling` field in the tool response controls what happens
@@ -77,6 +81,7 @@ export const SESSION_TOOLS: Tool[] = [
 
       // -----------------------------------------------
       // NON_BLOCKING — AI keeps talking, result absorbed silently
+      // Uses behavior: "NON_BLOCKING" per the GenAI SDK spec
       // -----------------------------------------------
       {
         name: "add_to_whiteboard",
@@ -289,7 +294,6 @@ export const SESSION_TOOLS: Tool[] = [
 
       // -----------------------------------------------
       // Unified attachment UI (documents + images)
-      // Replaces the old show_upload_ui + show_camera_ui
       // -----------------------------------------------
       {
         name: "show_attachment_ui",
