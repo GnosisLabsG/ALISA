@@ -1,6 +1,8 @@
 # ALISA — AI Live Learning Companion
 
-![ALISA Architecture](./ALISA.png)
+<p align="center">
+  <img src="./ALISA.png" alt="ALISA Architecture">
+</p>
 
 > **A**rtificial **L**earning **I**ntelligent... **S**omething **A**mazing ¯\\\_(ツ)\_/¯
 
