@@ -1,5 +1,7 @@
 # ALISA — AI Live Learning Companion
 
+![ALISA Architecture](./icons.png)
+
 > **A**rtificial **L**earning **I**ntelligent... **S**omething **A**mazing ¯\\\_(ツ)\_/¯
 
 A real-time, voice-first AI tutor powered by the **Gemini Live API**. Students speak naturally, receive instant spoken responses, and get visual explanations on a live interactive whiteboard — no typing required.
