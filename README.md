@@ -29,47 +29,7 @@ A real-time, voice-first AI tutor powered by the **Gemini Live API**. Students s
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         STUDENT BROWSER                         │
-│                                                                 │
-│  ┌──────────┐  ┌───────────┐  ┌────────┐  ┌─────────────────┐  │
-│  │ Voice Orb│  │ Whiteboard│  │ Canvas │  │ Camera Preview  │  │
-│  └────┬─────┘  └───────────┘  └────────┘  └────────┬────────┘  │
-│       │                                             │           │
-│       │  Audio/Video (WebSocket)                    │ 1 FPS     │
-│       ▼                                             ▼           │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │              Gemini Live API (Direct WebSocket)          │   │
-│  │         gemini-2.5-flash-native-audio-preview            │   │
-│  │    Voice ↔ Audio  |  Vision  |  15 Function Tools        │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└─────────────┬───────────────────────────────────────────────────┘
-              │ API calls (session start, RAG search,
-              │ document upload, cleanup)
-              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    GOOGLE CLOUD RUN                              │
-│                  Next.js 16 (App Router)                         │
-│                                                                 │
-│  /api/session/start ─── GenAI SDK model validation              │
-│  /api/session/search-knowledge ─── Embed → Pinecone → Rerank   │
-│  /api/session/refresh-token ─── GenAI SDK ephemeral tokens      │
-│  /api/session/cleanup ─── Pinecone + GCS cleanup                │
-│  /api/documents/upload ─── Orchestrates full RAG pipeline       │
-└───────┬──────────────┬──────────────┬───────────────────────────┘
-        │              │              │
-        ▼              ▼              ▼
-┌──────────────┐ ┌──────────┐ ┌──────────────────────────────────┐
-│Google Cloud  │ │ Pinecone │ │         Modal (GPU)               │
-│  Storage     │ │          │ │                                    │
-│              │ │ Hybrid   │ │  MinerU (PDF→MD, OCR, images)     │
-│ Doc images   │ │ search:  │ │  Pandoc+Mammoth (DOCX→MD)         │
-│ Markdown     │ │ Dense +  │ │  Docling+Voyage (semantic chunks)  │
-│ Attachments  │ │ cBM25    │ │  GPT-4o-mini (contextual retrieval)│
-│              │ │ Reranker │ │  BM25Encoder (sparse vectors)      │
-└──────────────┘ └──────────┘ └──────────────────────────────────┘
-```
+![ALISA Architecture](./architecture.png)
 
 ---
 
