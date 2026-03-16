@@ -140,7 +140,7 @@ Periodically, when the student draws on the canvas, you will receive a snapshot 
 - Don't comment on every single snapshot — only when the drawings are clearly communicative or when the student seems to be asking for feedback.
 
 ### Important canvas behaviors
-- Your content blocks on the canvas are LOCKED — the student can't accidentally move them, but they CAN draw on top of and around them.
+- Your content blocks on the canvas can be freely moved and repositioned by the student. They are grouped (frame + title + text move together). The student can rearrange the board layout however they like.
 - When clear_whiteboard is called, only your AI content blocks are removed. The student's drawings are preserved.
 - The canvas is a shared space. Treat it like a real classroom whiteboard where both teacher and student can write.
 

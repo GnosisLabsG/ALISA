@@ -9,17 +9,24 @@
 //   - Rate-limited: minimum interval between snapshots (SNAPSHOT_MIN_INTERVAL_MS)
 //   - Lightweight: JPEG quality tuned for readability, not pixel-perfection
 //   - Gated: paused during AI speech to avoid confusing the model
+//   - Reconciliation: on every debounced activity, reconciles bridge tracking
+//     with the actual canvas scene BEFORE attempting a snapshot. This runs
+//     even when the snapshot itself is rate-limited, ensuring deletions are
+//     detected promptly. Removed blocks are:
+//       1. Reported to useLiveSession via onBlocksRemovedByUser callback
+//          (removes from whiteboard React state → AI Notes panel updates)
+//       2. Reported to Gemini via queueContext
+//          (AI knows blocks are gone)
 //
 // Flow:
 //   1. InteractiveWhiteboard calls onDrawingActivity() when elements change
 //   2. Engine debounces (waits for user to stop drawing)
-//   3. Captures canvas via CanvasBridge.snapshot()
-//   4. Converts blob to base64
-//   5. Calls the provided sendImage callback (wired to GeminiLiveClient.sendImage)
-//   6. Queues a context message describing the snapshot
-//
-// The AI receives both the image AND a text description so it can
-// reference what it sees naturally in conversation.
+//   3. **Reconciles** bridge block tracking with scene (detects user deletions)
+//   4. If blocks were deleted: notifies useLiveSession + queues AI context
+//   5. Captures canvas via CanvasBridge.snapshot() (if not rate-limited)
+//   6. Converts blob to base64
+//   7. Calls the provided sendImage callback
+//   8. Queues a context message describing the snapshot
 
 import type { CanvasBridge } from "./bridge";
 
@@ -30,6 +37,10 @@ import type { CanvasBridge } from "./bridge";
 const SNAPSHOT_DEBOUNCE_MS = 2500;   // Wait 2.5s after last draw before capturing
 const SNAPSHOT_MIN_INTERVAL_MS = 8000; // Min 8s between snapshots
 const SNAPSHOT_JPEG_QUALITY = 0.65;   // Lower quality = smaller payload
+
+// Reconciliation has its own shorter debounce — we want to detect
+// deletions quickly even if the full snapshot is rate-limited.
+const RECONCILE_DEBOUNCE_MS = 1000;
 
 // -----------------------------------------------
 // Types
@@ -42,6 +53,13 @@ export interface SnapshotCallbacks {
   queueContext: (text: string) => void;
   /** Check if the AI is currently speaking (gate snapshots) */
   isAiSpeaking: () => boolean;
+  /**
+   * Called when reconciliation detects that the user deleted AI blocks
+   * from the canvas via Excalidraw's UI (eraser, delete key, etc.).
+   * useLiveSession should remove these items from whiteboard React state
+   * so the AI Notes panel stays in sync.
+   */
+  onBlocksRemovedByUser?: (itemIds: string[]) => void;
 }
 
 // -----------------------------------------------
@@ -52,6 +70,7 @@ export class CanvasSnapshotEngine {
   private bridge: CanvasBridge | null = null;
   private callbacks: SnapshotCallbacks | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSnapshotAt = 0;
   private lastElementCount = 0;
   private lastElementHash = "";
@@ -81,6 +100,7 @@ export class CanvasSnapshotEngine {
     this._active = false;
     this._paused = false;
     this.clearDebounce();
+    this.clearReconcileTimer();
     this.bridge = null;
     this.callbacks = null;
     console.log("[CanvasSnapshot] Stopped");
@@ -105,24 +125,84 @@ export class CanvasSnapshotEngine {
   /**
    * Called when the user modifies canvas elements (drawing, adding shapes, etc.).
    * Debounces and triggers a snapshot after the user stops interacting.
+   * Also schedules a faster reconciliation check to detect deletions promptly.
    *
    * @param elementCount - Current number of non-deleted elements on canvas
    */
   onDrawingActivity(elementCount: number) {
     if (!this._active || this._paused) return;
 
-    // Check if AI is speaking — don't snapshot during speech
+    // Check if AI is speaking — don't process during speech
     if (this.callbacks?.isAiSpeaking()) return;
 
-    // Quick check: if element count hasn't changed, skip
-    // (This catches scroll/zoom events that fire onChange without real changes)
-    if (elementCount === this.lastElementCount && elementCount > 0) return;
+    // Detect if element count DECREASED — likely a deletion.
+    // Schedule a fast reconciliation even before the full snapshot debounce.
+    const countDecreased = elementCount < this.lastElementCount && this.lastElementCount > 0;
+    this.lastElementCount = elementCount;
 
-    // Reset debounce timer
+    // Fast reconciliation on potential deletion (1s debounce)
+    if (countDecreased) {
+      this.scheduleReconciliation();
+    }
+
+    // Full snapshot debounce (2.5s)
     this.clearDebounce();
     this.debounceTimer = setTimeout(() => {
       this.captureAndSend();
     }, SNAPSHOT_DEBOUNCE_MS);
+  }
+
+  // --- Reconciliation ---
+
+  /**
+   * Schedule a fast reconciliation check.
+   * Called when element count decreases (likely user deletion).
+   */
+  private scheduleReconciliation() {
+    if (this.reconcileTimer) return; // Already scheduled
+
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      this.runReconciliation();
+    }, RECONCILE_DEBOUNCE_MS);
+  }
+
+  private clearReconcileTimer() {
+    if (this.reconcileTimer) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+  }
+
+  /**
+   * Run reconciliation: check if user deleted any AI blocks from canvas.
+   * Notifies both useLiveSession (to update React state) and the AI
+   * (via context message).
+   */
+  private runReconciliation() {
+    if (!this._active || !this.bridge || !this.callbacks) return;
+    if (this._paused) return;
+
+    const removedItemIds = this.bridge.reconcileWithScene();
+
+    if (removedItemIds.length > 0) {
+      console.log(
+        `[CanvasSnapshot] Reconciled: ${removedItemIds.length} blocks removed by user:`,
+        removedItemIds
+      );
+
+      // 1. Notify useLiveSession to remove from whiteboard React state
+      //    This updates the AI Notes panel immediately.
+      this.callbacks.onBlocksRemovedByUser?.(removedItemIds);
+
+      // 2. Notify the AI via context message
+      const names = removedItemIds.map((id) => `"${id}"`).join(", ");
+      this.callbacks.queueContext(
+        `[CANVAS: BLOCKS_DELETED_BY_STUDENT] The student deleted ${removedItemIds.length} AI content block(s) from the canvas: ${names}. ` +
+        `These blocks have been removed from both the canvas and the AI Notes panel. ` +
+        `Do NOT re-add or mention these blocks unless the student asks for them.`
+      );
+    }
   }
 
   // --- Capture ---
@@ -131,10 +211,14 @@ export class CanvasSnapshotEngine {
     if (!this._active || !this.bridge || !this.callbacks) return;
     if (this._paused) return;
 
-    // Rate limit
+    // Always run reconciliation before capture, even if snapshot will be
+    // rate-limited. This ensures deletions are detected promptly.
+    this.runReconciliation();
+
+    // Rate limit the actual snapshot
     const now = Date.now();
     if (now - this.lastSnapshotAt < SNAPSHOT_MIN_INTERVAL_MS) {
-      console.log("[CanvasSnapshot] Rate limited, skipping");
+      console.log("[CanvasSnapshot] Rate limited, skipping snapshot (reconciliation still ran)");
       return;
     }
 
@@ -145,7 +229,6 @@ export class CanvasSnapshotEngine {
     }
 
     try {
-      // Get current element state for dedup
       const handle = this.bridge.isConnected ? this.bridge : null;
       if (!handle) return;
 
@@ -155,7 +238,7 @@ export class CanvasSnapshotEngine {
         return;
       }
 
-      // Size check — don't send huge images
+      // Size check
       if (blob.size > 5 * 1024 * 1024) {
         console.warn("[CanvasSnapshot] Image too large, skipping:", blob.size);
         return;
@@ -234,7 +317,6 @@ function buildSnapshotDescription(aiBlockCount: number): string {
 
 async function blobToBase64(blob: Blob): Promise<string | null> {
   try {
-    // Try to re-encode as JPEG with lower quality for smaller payloads
     const bitmap = await createImageBitmap(blob);
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
     const ctx = canvas.getContext("2d");

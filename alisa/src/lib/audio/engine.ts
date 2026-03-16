@@ -26,13 +26,19 @@
 //     interruptions due to speaker echo, while preserving the user's
 //     ability to intentionally interrupt by speaking at normal volume
 //
-// Background tab behavior (v2.3):
-//   - Mic tracks stay ENABLED when tab is hidden — audio continues
-//     streaming to Gemini so the user can keep talking while in
-//     another tab. The AudioWorklet runs on a separate audio thread
-//     that isn't affected by Chrome's background timer throttling.
-//   - On page visible: defensive AudioContext.resume() for Safari
-//   - WebSocket + audio playback exempt tab from aggressive throttling
+// Background tab behavior (v2.5 — FIXED):
+//   - AudioContext keepalive: a periodic interval (every 3s) checks if
+//     AudioContext was suspended by the browser and immediately resumes it.
+//     Chrome/Safari can suspend AudioContext in background tabs to save
+//     battery, which silently kills all audio processing.
+//   - Mic track monitoring: the keepalive interval also checks if the
+//     mic MediaStreamTrack is still alive (readyState !== "ended").
+//   - On page visible: defensive AudioContext.resume() + mic health check.
+//   - On page hidden: immediate AudioContext.resume() to catch early
+//     suspension, then the keepalive interval handles ongoing checks.
+//   - WebSocket keepalive (from client.ts) keeps the tab exempted from
+//     aggressive timer throttling, and the AudioWorklet runs on the audio
+//     render thread which is not subject to main-thread throttling.
 //
 // Cross-browser fixes:
 //   - AudioWorkletNode output connected to destination via silent GainNode
@@ -63,6 +69,10 @@ const SCRIPT_PROCESSOR_BUFFER = 4096;
 // Time to wait for the worklet to produce its first message.
 // If no message arrives, fall back to ScriptProcessor.
 const WORKLET_HEALTH_TIMEOUT_MS = 3000;
+
+// How often to check AudioContext state + mic health in background.
+// 3s is fast enough to catch suspensions before the user notices.
+const BG_KEEPALIVE_INTERVAL_MS = 3000;
 
 // -----------------------------------------------
 // Debug logger
@@ -143,8 +153,6 @@ export class AudioEngine {
   private _gatedFrameCount = 0;
 
   // --- Echo suppression ---
-  // When active, mic frames below the energy threshold are silently dropped.
-  // This filters speaker echo while allowing real speech through for interruption.
   private _echoSuppressionActive = false;
   private _echoSuppressionThreshold = 0;
   private _suppressedFrameCount = 0;
@@ -153,6 +161,13 @@ export class AudioEngine {
   // --- Worklet health check ---
   private _workletHealthTimer: ReturnType<typeof setTimeout> | null = null;
   private _workletReceivedData = false;
+
+  // --- Background AudioContext keepalive ---
+  // Periodically checks if AudioContext got suspended in background and resumes it.
+  // Also monitors mic track health. This is the primary fix for "mic not working
+  // when tab is in background" — without it, Chrome/Safari can silently suspend
+  // the AudioContext, killing all audio processing.
+  private _bgKeepaliveInterval: ReturnType<typeof setInterval> | null = null;
 
   // --- Stats ---
   private _chunksReceived = 0;
@@ -201,16 +216,6 @@ export class AudioEngine {
 
   /**
    * Enable/disable echo suppression.
-   *
-   * When active, mic frames are checked for RMS energy before forwarding.
-   * Frames below the threshold (echo/background noise) are silently dropped.
-   * Frames above (real human speech) are forwarded normally.
-   *
-   * This allows the user to interrupt the AI by speaking at normal volume
-   * while filtering out speaker echo that would cause false interruptions.
-   *
-   * @param active - Whether to enable echo suppression
-   * @param threshold - RMS energy threshold (0-1). Typical: 0.08
    */
   setEchoSuppression(active: boolean, threshold = 0) {
     if (this._echoSuppressionActive === active) return;
@@ -355,20 +360,15 @@ export class AudioEngine {
   }
 
   // =================================================================
-  // Page Visibility Handling
+  // Page Visibility Handling (v2.5)
   //
-  // FIX: Mic tracks are NO LONGER disabled when the tab is hidden.
-  // Previously, onPageHidden() set track.enabled = false on all mic
-  // tracks, which meant Gemini received zero audio when the user
-  // switched tabs — making it impossible to talk to the AI.
+  // On hidden: immediately try to resume AudioContext (catch early
+  // suspension) — the background keepalive interval handles ongoing checks.
   //
-  // The AudioWorklet runs on a separate audio thread unaffected by
-  // Chrome's background timer throttling. The WebSocket connection
-  // and audio playback also exempt the tab from aggressive throttling.
-  // So mic capture continues normally in the background.
+  // On visible: defensive AudioContext.resume() + mic track health check.
   //
-  // We only use the visibility handler now to defensively resume
-  // the AudioContext on return (Safari can suspend it).
+  // Mic tracks are NEVER disabled — audio continues streaming so the user
+  // can keep talking while in another tab.
   // =================================================================
 
   private installVisibilityHandler() {
@@ -377,17 +377,33 @@ export class AudioEngine {
     this._visibilityHandler = () => {
       if (document.visibilityState === "visible") {
         this.onPageVisible();
+      } else {
+        this.onPageHidden();
       }
-      // FIX: No action on "hidden" — mic stays active in background
     };
 
     document.addEventListener("visibilitychange", this._visibilityHandler);
   }
 
-  private onPageVisible() {
-    audioLog("Page visible — ensuring AudioContext is running");
+  private onPageHidden() {
+    audioLog("Page hidden — ensuring AudioContext stays running");
 
-    // Safari sometimes suspends AudioContext when tab is backgrounded
+    // Immediately try to resume if already suspended.
+    // Some browsers suspend AudioContext the moment the tab goes hidden.
+    if (this.audioContext?.state === "suspended") {
+      this.audioContext.resume().then(() => {
+        audioLog(`Context resumed on hide, state: ${this.audioContext?.state}`);
+      }).catch(() => {});
+    }
+
+    // The background keepalive interval (started in startMic) will
+    // continue checking every 3s and resuming if needed.
+  }
+
+  private onPageVisible() {
+    audioLog("Page visible — checking AudioContext and mic health");
+
+    // Resume AudioContext if it got suspended while in background
     if (this.audioContext?.state === "suspended") {
       this.audioContext.resume().then(() => {
         audioLog(`Context resumed on visibility, state: ${this.audioContext?.state}`);
@@ -397,9 +413,14 @@ export class AudioEngine {
     // Verify mic stream is still healthy (tracks can end unexpectedly)
     if (this._isMicActive && this.micStream) {
       const track = this.micStream.getAudioTracks()[0];
-      if (track && track.readyState === "ended") {
-        console.warn("[AudioEngine] Mic track ended while in background — stream may need restart");
-        // Don't auto-restart here; let useLiveSession handle reconnection
+      if (track) {
+        if (track.readyState === "ended") {
+          console.warn("[AudioEngine] Mic track ended while in background — stream may need restart");
+        } else if (!track.enabled) {
+          // Re-enable if something disabled it
+          console.warn("[AudioEngine] Mic track was disabled — re-enabling");
+          track.enabled = true;
+        }
       }
     }
   }
@@ -408,6 +429,61 @@ export class AudioEngine {
     return typeof document !== "undefined"
       ? document.visibilityState === "visible"
       : true;
+  }
+
+  // =================================================================
+  // Background AudioContext Keepalive (v2.5 — NEW)
+  //
+  // Chrome and Safari can suspend the AudioContext when a tab goes to
+  // background to save battery. When this happens, the AudioWorklet
+  // stops calling process() and no mic data flows.
+  //
+  // This interval runs every 3s and:
+  //   1. Checks if AudioContext is suspended → resumes it
+  //   2. Checks if mic track is still alive → warns if ended
+  //   3. Ensures mic track is still enabled → re-enables if needed
+  //
+  // Started when mic capture begins, stopped when mic stops.
+  // =================================================================
+
+  private startBackgroundKeepalive() {
+    this.stopBackgroundKeepalive();
+
+    this._bgKeepaliveInterval = setInterval(() => {
+      if (!this.audioContext || !this._isMicActive) return;
+
+      // Check 1: Resume AudioContext if suspended
+      if (this.audioContext.state === "suspended") {
+        console.log("[AudioEngine] Background keepalive: AudioContext suspended — resuming");
+        this.audioContext.resume().catch((err) => {
+          console.warn("[AudioEngine] Background keepalive: resume failed:", err);
+        });
+      }
+
+      // Check 2: Verify mic track is still alive and enabled
+      if (this.micStream) {
+        const track = this.micStream.getAudioTracks()[0];
+        if (track) {
+          if (track.readyState === "ended") {
+            console.warn("[AudioEngine] Background keepalive: mic track ended");
+            // Don't auto-restart — let useLiveSession handle reconnection
+          } else if (!track.enabled) {
+            console.warn("[AudioEngine] Background keepalive: mic track disabled — re-enabling");
+            track.enabled = true;
+          }
+        }
+      }
+    }, BG_KEEPALIVE_INTERVAL_MS);
+
+    audioLog("Background keepalive started");
+  }
+
+  private stopBackgroundKeepalive() {
+    if (this._bgKeepaliveInterval) {
+      clearInterval(this._bgKeepaliveInterval);
+      this._bgKeepaliveInterval = null;
+      audioLog("Background keepalive stopped");
+    }
   }
 
   // =================================================================
@@ -485,16 +561,16 @@ export class AudioEngine {
     }
 
     this._isMicActive = true;
+
+    // Start the background keepalive that prevents AudioContext suspension
+    // when the tab goes to background. This is critical for mic to work
+    // across tab switches.
+    this.startBackgroundKeepalive();
   }
 
   /**
    * Shared mic frame handler — called by both worklet and ScriptProcessor paths.
    * Applies capture gating and echo suppression before forwarding to the callback.
-   *
-   * Order of checks:
-   *   1. Hard gate (tool calls) — drops everything
-   *   2. Echo suppression (AI speaking) — drops quiet frames, passes loud ones
-   *   3. Forward to onAudioChunk callback
    */
   private handleMicFrame(pcmBuffer: ArrayBuffer) {
     if (!this.onAudioChunk) return;
@@ -506,8 +582,6 @@ export class AudioEngine {
     }
 
     // Echo suppression: check frame energy during AI speech.
-    // Only frames with energy above the threshold (real human speech)
-    // are forwarded. Quiet echo from speakers is silently dropped.
     if (this._echoSuppressionActive) {
       const energy = computeFrameEnergy(pcmBuffer);
       if (energy < this._echoSuppressionThreshold) {
@@ -550,8 +624,6 @@ export class AudioEngine {
     // FIX: Connect worklet output to destination via a silent GainNode.
     // Chrome and Safari optimize away nodes whose output doesn't reach
     // the destination — they stop calling process() entirely.
-    // Routing through a zero-gain node keeps the worklet alive without
-    // producing audible output.
     this.silentGainNode = this.audioContext.createGain();
     this.silentGainNode.gain.value = 0;
     this.micNode.connect(this.silentGainNode);
@@ -559,15 +631,12 @@ export class AudioEngine {
 
     console.log("[AudioEngine] Worklet capture started (output → silent gain → destination)");
 
-    // Start health check timer — if worklet doesn't produce data
-    // within the timeout, fall back to ScriptProcessor
+    // Start health check timer
     this.startWorkletHealthCheck();
   }
 
   /**
    * Start a timer that monitors whether the worklet is producing data.
-   * If no data arrives within WORKLET_HEALTH_TIMEOUT_MS, tear down
-   * the worklet and fall back to ScriptProcessor.
    */
   private startWorkletHealthCheck() {
     this.clearWorkletHealthTimer();
@@ -592,7 +661,6 @@ export class AudioEngine {
 
   /**
    * Tear down the worklet capture path without stopping the mic stream.
-   * Used when falling back to ScriptProcessor mid-session.
    */
   private teardownWorkletCapture() {
     if (this.micNode) {
@@ -603,7 +671,6 @@ export class AudioEngine {
       this.silentGainNode.disconnect();
       this.silentGainNode = null;
     }
-    // micSource stays alive — ScriptProcessor will reconnect to it
   }
 
   private startScriptProcessorCapture() {
@@ -646,6 +713,7 @@ export class AudioEngine {
 
   stopMic() {
     this.clearWorkletHealthTimer();
+    this.stopBackgroundKeepalive();
     this.micNode?.disconnect();
     this.micSource?.disconnect();
     this.micStream?.getTracks().forEach((t) => t.stop());
@@ -979,7 +1047,6 @@ function applyFadeOut(samples: Float32Array, fadeSamples: number): Float32Array 
 
 /**
  * Convert raw PCM ArrayBuffer (16-bit signed LE) to Float32Array.
- * Multiplies by reciprocal instead of dividing (faster on some engines).
  */
 function convertPcmToFloat32(pcmData: ArrayBuffer): Float32Array {
   const int16 = new Int16Array(pcmData);

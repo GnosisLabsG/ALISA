@@ -13,6 +13,8 @@
 //   - A blockMap tracks which canvas elements belong to which whiteboard item
 //   - stripMarkdown converts rich markdown to clean text for canvas rendering
 //   - The full rich rendering (LaTeX, code, mermaid) stays in the AI Notes panel
+//   - reconcileWithScene() syncs bridge tracking with actual canvas state,
+//     detecting when the user deletes AI blocks via Excalidraw's UI
 //
 // The canvas shows a SIMPLIFIED visual representation. Think of it as
 // the teacher's handwritten summary on the board, not a pixel-perfect
@@ -158,7 +160,6 @@ export class CanvasBridge {
         strokeWidth: 1,
         roundness: { type: 3 },
         groupIds: [groupId],
-        locked: true,
       })
     );
     elementIds.push(bgId);
@@ -177,7 +178,6 @@ export class CanvasBridge {
           fontFamily: 2,
           strokeColor: palette.title,
           groupIds: [groupId],
-          locked: true,
         })
       );
       elementIds.push(titleId);
@@ -196,7 +196,6 @@ export class CanvasBridge {
         fontFamily: 2,
         strokeColor: "#374151",
         groupIds: [groupId],
-        locked: true,
         width: BLOCK_WIDTH - BLOCK_PADDING * 2,
       })
     );
@@ -252,7 +251,6 @@ export class CanvasBridge {
     const highlightId = makeId();
 
     if (style === "underline") {
-      // Underline: thin rectangle at the bottom of the block
       this.handle.addElements([
         createRectangle({
           id: highlightId,
@@ -268,7 +266,6 @@ export class CanvasBridge {
         }),
       ]);
     } else {
-      // Colored overlay ellipse around the block
       this.handle.addElements([
         createEllipse({
           id: highlightId,
@@ -300,7 +297,6 @@ export class CanvasBridge {
     const block = this.blocks.get(itemId);
     if (!block) return false;
 
-    // Get current elements, filter out this block's elements
     const api = this.handle.getApi();
     if (!api) return false;
 
@@ -313,6 +309,51 @@ export class CanvasBridge {
 
     this.blocks.delete(itemId);
     return true;
+  }
+
+  // ---- Reconciliation ----
+
+  /**
+   * Reconcile the bridge's tracked blocks with the actual canvas scene.
+   *
+   * Checks each tracked block's elements against the current scene.
+   * If ALL elements of a block have been deleted (via Excalidraw UI —
+   * eraser, delete key, etc.), the block is pruned from the bridge.
+   *
+   * This fixes the issue where the AI still "sees" canvas blocks that
+   * the user manually deleted, because the bridge's blockMap was stale.
+   *
+   * @returns Array of itemIds that were removed from tracking
+   */
+  reconcileWithScene(): string[] {
+    if (!this.handle) return [];
+
+    const api = this.handle.getApi();
+    if (!api) return [];
+
+    // Get all non-deleted element IDs currently on the scene
+    const sceneElements = api.getSceneElements() as { id: string }[];
+    const liveIds = new Set(sceneElements.map((el) => el.id));
+
+    const removedItemIds: string[] = [];
+
+    for (const [itemId, block] of this.blocks) {
+      // Check how many of this block's elements are still alive
+      const aliveCount = block.elementIds.filter((id) => liveIds.has(id)).length;
+
+      // If ALL elements are gone, the user deleted the entire block
+      if (aliveCount === 0) {
+        removedItemIds.push(itemId);
+      }
+    }
+
+    // Prune dead blocks from tracking
+    for (const itemId of removedItemIds) {
+      this.blocks.delete(itemId);
+      console.log(`[CanvasBridge] Reconciled: block "${itemId}" removed by user`);
+    }
+
+    return removedItemIds;
   }
 
   // ---- Clear ----
@@ -357,7 +398,6 @@ export class CanvasBridge {
 
   /**
    * Export the canvas as a PNG blob for sending to Gemini.
-   * Used in Batch 4 for AI awareness of user drawings.
    */
   async snapshot(): Promise<Blob | null> {
     return this.handle?.exportToBlob() ?? null;
@@ -392,60 +432,25 @@ export class CanvasBridge {
 export function stripMarkdown(md: string): string {
   let text = md;
 
-  // Remove image links: ![alt](url)
   text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, "[$1 image]");
-
-  // Remove regular links: [text](url) → text
   text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
-
-  // Remove image-link tags: <image-link>url</image-link>
   text = text.replace(/<image-link>.*?<\/image-link>/g, "[image]");
-
-  // Remove HTML tags (spans, marks, etc.)
   text = text.replace(/<[^>]+>/g, "");
-
-  // Display math $$...$$ → [equation]
   text = text.replace(/\$\$[\s\S]+?\$\$/g, "[equation]");
-
-  // Inline math $...$ → keep the inner expression
   text = text.replace(/\$([^$\n]+?)\$/g, "$1");
-
-  // Fenced code blocks ```lang ... ``` → [code: lang]
   text = text.replace(/```(\w+)?\n[\s\S]*?```/g, (_, lang) =>
     lang ? `[${lang} code]` : "[code]"
   );
-
-  // Inline code `...` → keep content
   text = text.replace(/`([^`]+)`/g, "$1");
-
-  // Mermaid diagrams → [diagram]
   text = text.replace(/```mermaid[\s\S]*?```/g, "[diagram]");
-
-  // Headings: ## Title → Title
   text = text.replace(/^#{1,6}\s+/gm, "");
-
-  // Bold **text** → text
   text = text.replace(/\*\*(.+?)\*\*/g, "$1");
-
-  // Italic *text* → text
   text = text.replace(/\*(.+?)\*/g, "$1");
-
-  // Highlight ==text== → text
   text = text.replace(/==(.+?)==/g, "$1");
-
-  // Horizontal rules
   text = text.replace(/^---$/gm, "");
-
-  // Ordered list items: 1. → •
   text = text.replace(/^\d+\.\s+/gm, "• ");
-
-  // Unordered list items: - → •
   text = text.replace(/^[-*]\s+/gm, "• ");
-
-  // Input zones {{input:id:placeholder}} → [___]
   text = text.replace(/\{\{input:[^}]+\}\}/g, "[___]");
-
-  // Collapse multiple blank lines
   text = text.replace(/\n{3,}/g, "\n\n");
 
   return text.trim();
@@ -455,9 +460,6 @@ export function stripMarkdown(md: string): string {
 // Text wrapping
 // -----------------------------------------------
 
-/**
- * Wrap text to a max width and cap total lines.
- */
 function wrapText(text: string, maxChars: number, maxLines: number): string {
   const inputLines = text.split("\n");
   const outputLines: string[] = [];
@@ -470,7 +472,6 @@ function wrapText(text: string, maxChars: number, maxLines: number): string {
       continue;
     }
 
-    // Word-wrap long lines
     const words = line.split(/\s+/);
     let current = "";
     for (const word of words) {

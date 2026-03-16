@@ -29,8 +29,13 @@ export const ECHO_SUPPRESSION_THRESHOLD = 0.04;
 export const AUDIO_DEBUG = false;
 
 // WebSocket health monitoring
-export const WS_HEALTH_INTERVAL_MS = 5000;
-export const WS_STALE_TIMEOUT_MS = 30_000;
+export const WS_HEALTH_INTERVAL_MS = 10_000;
+export const WS_STALE_TIMEOUT_MS = 120_000;
+
+// Keepalive: send a silent audio frame to prevent idle disconnects.
+// Gemini Live API doesn't send pings during silence, so we must
+// keep the connection warm from the client side.
+export const WS_KEEPALIVE_INTERVAL_MS = 20_000;
 
 // RAG config
 export const PRELOAD_CHUNK_COUNT = 10;

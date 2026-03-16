@@ -31,6 +31,9 @@
 //     auto-routed by file type
 //   - Interactive canvas: CanvasBridge places AI content on Excalidraw canvas,
 //     CanvasSnapshotEngine captures user drawings and sends to Gemini
+//   - Canvas deletion sync: when user deletes AI blocks from canvas via
+//     Excalidraw UI, the snapshot engine reconciles and removes them from
+//     whiteboard React state (AI Notes panel) + notifies the AI
 //   - Capabilities showcase: show_capabilities tool triggers visual ring
 //   - Ghost turn loop prevention: tracks whether model produced audio in each
 //     turn. Empty turn_complete events (no audio) skip context flush to break
@@ -80,13 +83,10 @@ import { NON_BLOCKING_TOOLS, WHEN_IDLE_TOOLS } from "@/lib/session/tools";
 // Minimum interval between turn_complete events to be considered distinct.
 const TURN_COMPLETE_DEDUP_MS = 600;
 
-// Extended dedup window after tool calls — Gemini's duplicate responses
-// after tool calls can be spaced further apart than normal turn_completes.
+// Extended dedup window after tool calls.
 const TURN_COMPLETE_DEDUP_POST_TOOL_MS = 1200;
 
 // Delay before flushing context queue after all tool calls resolve.
-// Lets Gemini finish its post-tool-call response before receiving new context,
-// which is the primary trigger for "speaks twice" behavior.
 const POST_TOOL_CONTEXT_FLUSH_DELAY_MS = 800;
 
 // Debounce window for batching rapid context messages into one update.
@@ -139,7 +139,6 @@ function serializeWhiteboard(items: WhiteboardItem[]): string {
 
     const section = `${label} ${id}${title}:\n${body}`;
 
-    // Stop adding if we'd exceed the total budget
     if (totalLen + section.length > MAX_WHITEBOARD_SERIALIZED_CHARS && parts.length > 0) {
       parts.push(`...[${items.length - i} more section(s) truncated]`);
       break;
@@ -179,7 +178,6 @@ function isImageFile(file: File): boolean {
 
 function isDocumentFile(file: File): boolean {
   if (file.type in ATTACHMENT_DOCUMENT_TYPES) return true;
-  // Fallback: check extension
   const ext = file.name.split(".").pop()?.toLowerCase();
   return !!ext && ["pdf", "docx", "txt", "md"].includes(ext);
 }
@@ -240,29 +238,23 @@ export function useLiveSession(): UseLiveSessionReturn {
   const lastTurnCompleteAt = useRef(0);
   const hadUserInputSinceLastTurn = useRef(false);
 
-  // Ghost turn loop detection: tracks whether the model produced any audio
-  // in the current turn. A turn_complete with no audio is an "empty turn" —
-  // likely caused by our sendContextUpdate triggering a vacuous model response.
-  // We avoid flushing context again on empty turns to break the loop.
+  // Ghost turn loop detection
   const hadAudioInCurrentTurn = useRef(false);
   const consecutiveEmptyTurns = useRef(0);
 
-  // Reconnect cooldown: prevents rapid stale→reconnect→stale cycles.
-  // After a successful reconnect, we record the time. If a disconnect
-  // happens within RECONNECT_COOLDOWN_MS, we don't auto-reconnect.
+  // Reconnect cooldown
   const reconnectCompletedAt = useRef(0);
 
-  // Post-tool-call tracking for duplicate response mitigation
+  // Post-tool-call tracking
   const lastToolCallResolvedAt = useRef(0);
   const postToolFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Ref-backed aiState: avoids redundant React re-renders.
+  // Ref-backed aiState
   const aiStateRef = useRef<LiveSessionState["aiState"]>("idle");
   const setAiStateDeduped = useCallback((next: LiveSessionState["aiState"]) => {
     if (aiStateRef.current !== next) {
       loggerRef.current?.log("ai:state", { from: aiStateRef.current, to: next });
 
-      // Echo suppression: activate when AI speaks, deactivate when idle.
       const audio = audioRef.current;
       if (audio) {
         if (next === "speaking") {
@@ -272,10 +264,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
       }
 
-      // Camera frame gating: stop sending video frames while AI is speaking
-      // or thinking. Continuous video frames during AI speech confuse the
-      // model's response generation, causing silent/truncated audio output.
-      // The camera stream and preview stay alive — only frame *sending* stops.
       if (next === "speaking" || next === "thinking") {
         cameraGatedRef.current = true;
       } else if (next === "idle") {
@@ -428,10 +416,6 @@ export function useLiveSession(): UseLiveSessionReturn {
   const transitionToIdle = useCallback((skipFlush = false) => {
     setAiStateDeduped("idle");
 
-    // When skipFlush is true, we go idle but don't send any context.
-    // This breaks the ghost turn loop: empty turn_complete → flush → empty turn_complete.
-    // The queued context messages stay in the queue and will be flushed
-    // on the next REAL turn (one that contained audio).
     if (skipFlush) {
       loggerRef.current?.log("context:flush-skipped", {
         reason: "empty-turn",
@@ -576,7 +560,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       case "add_to_whiteboard": {
-        // Dismiss capabilities ring — whiteboard will take over the center area
         setCapabilitiesVisible(false);
 
         const newItem: WhiteboardItem = {
@@ -891,7 +874,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       case "open_whiteboard": {
-        // Dismiss capabilities ring — whiteboard will take over the center area
         setCapabilitiesVisible(false);
         whiteboardOpenRef.current = true;
         setWhiteboardShowRequested(true);
@@ -906,20 +888,13 @@ export function useLiveSession(): UseLiveSessionReturn {
         break;
       }
 
-      // -----------------------------------------------
-      // Capabilities showcase
-      // -----------------------------------------------
       case "show_capabilities": {
         setCapabilitiesVisible(true);
         client.sendToolResponse(id, name, { displayed: true }, scheduling);
         break;
       }
 
-      // -----------------------------------------------
-      // Unified attachment UI
-      // -----------------------------------------------
       case "show_attachment_ui": {
-        // Dismiss capabilities ring — attachment button appears near the orb
         setCapabilitiesVisible(false);
         showAttachmentButtonRef.current(
           (args.message as string) || "Share a file or image"
@@ -934,11 +909,7 @@ export function useLiveSession(): UseLiveSessionReturn {
         break;
       }
 
-      // -----------------------------------------------
-      // Legacy tool name support (graceful migration)
-      // -----------------------------------------------
       case "show_upload_ui": {
-        // Dismiss capabilities ring (legacy tool name)
         setCapabilitiesVisible(false);
         showAttachmentButtonRef.current(
           (args.message as string) || "Share a file or image"
@@ -954,7 +925,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       }
 
       case "show_camera_ui": {
-        // Dismiss capabilities ring (legacy tool name)
         setCapabilitiesVisible(false);
         showAttachmentButtonRef.current(
           (args.message as string) || "Share a photo or image"
@@ -1073,8 +1043,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       await reattachMic(newClient);
       reattachCamera(newClient);
 
-      // Reset timestamps so the health checker doesn't immediately flag
-      // this fresh connection as stale.
       reconnectCompletedAt.current = Date.now();
       newClient.resetLastMessageTime();
 
@@ -1168,8 +1136,6 @@ export function useLiveSession(): UseLiveSessionReturn {
       reconnectAttemptRef.current = 0;
       isReconnectingRef.current = false;
 
-      // Reset timestamps so the health checker doesn't immediately flag
-      // this fresh connection as stale after silent resumption.
       reconnectCompletedAt.current = Date.now();
       newClient.resetLastMessageTime();
 
@@ -1211,7 +1177,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         case "connected":
           setStatus("connected");
           setError(null);
-          // Reset ghost turn tracking on fresh connection
           hadAudioInCurrentTurn.current = false;
           consecutiveEmptyTurns.current = 0;
           break;
@@ -1236,9 +1201,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           if (wasEnded || wasGoAway) break;
 
           if (isRetryable && !alreadyReconnecting) {
-            // Cooldown: don't auto-reconnect if we just finished one.
-            // This prevents the stale→reconnect→stale rapid cycle that
-            // happens when silent resumption succeeds but no messages flow.
             const sinceLastReconnect = Date.now() - reconnectCompletedAt.current;
             if (sinceLastReconnect < RECONNECT_COOLDOWN_MS && reconnectCompletedAt.current > 0) {
               loggerRef.current?.log("reconnect:cooldown-active", {
@@ -1262,8 +1224,6 @@ export function useLiveSession(): UseLiveSessionReturn {
         }
 
         case "audio":
-          // Track that this turn has real audio content.
-          // Used by turn_complete to detect ghost/empty turns.
           hadAudioInCurrentTurn.current = true;
           setAiStateDeduped("speaking");
           turnCompleteRef.current = false;
@@ -1276,14 +1236,10 @@ export function useLiveSession(): UseLiveSessionReturn {
 
         case "interrupted":
           loggerRef.current?.log("event:interrupted");
-          // Reset ghost turn tracking — an interrupt is a real user action
           hadAudioInCurrentTurn.current = false;
           consecutiveEmptyTurns.current = 0;
           turnCompleteRef.current = false;
           audioRef.current?.flush();
-          // After an interrupt, skip context flush. The user just spoke over
-          // the AI, so flushing context now would trigger an unwanted empty
-          // response from the model. Context stays queued for next real turn.
           transitionToIdle(true);
           break;
 
@@ -1310,14 +1266,8 @@ export function useLiveSession(): UseLiveSessionReturn {
           lastTurnCompleteAt.current = now;
           hadUserInputSinceLastTurn.current = false;
 
-          // ---- Ghost turn detection ----
-          // Check if the model produced ANY audio during this turn.
-          // An empty turn (no audio) means the model responded with silence,
-          // likely triggered by our sendContextUpdate two-step approach.
-          // We must NOT flush context again or we'll create an infinite loop:
-          //   empty turn → flush → empty turn → flush → ...
           const wasEmptyTurn = !hadAudioInCurrentTurn.current;
-          hadAudioInCurrentTurn.current = false; // Reset for next turn
+          hadAudioInCurrentTurn.current = false;
 
           if (wasEmptyTurn) {
             consecutiveEmptyTurns.current++;
@@ -1326,20 +1276,14 @@ export function useLiveSession(): UseLiveSessionReturn {
               pendingContext: pendingContextQueue.current.length,
             });
 
-            // Always skip context flush on empty turns to prevent the loop.
-            // Context messages stay queued and will be flushed on the next
-            // real turn (one that actually contained audio).
             const hasPendingAudio = audioRef.current?.hasPendingAudio;
             if (hasPendingAudio) {
               turnCompleteRef.current = true;
             } else {
               turnCompleteRef.current = false;
-              transitionToIdle(true); // skipFlush = true
+              transitionToIdle(true);
             }
 
-            // After too many consecutive empty turns, purge the context queue.
-            // These stale context messages (whiteboard state, camera state, etc.)
-            // are what's causing the loop — they're outdated by now anyway.
             if (consecutiveEmptyTurns.current >= MAX_CONSECUTIVE_EMPTY_TURNS) {
               loggerRef.current?.log("event:empty-turn-loop-broken", {
                 consecutive: consecutiveEmptyTurns.current,
@@ -1350,7 +1294,6 @@ export function useLiveSession(): UseLiveSessionReturn {
             break;
           }
 
-          // ---- Normal turn (had audio) ----
           consecutiveEmptyTurns.current = 0;
 
           const hasPending = audioRef.current?.hasPendingAudio;
@@ -1363,7 +1306,7 @@ export function useLiveSession(): UseLiveSessionReturn {
             turnCompleteRef.current = true;
           } else {
             turnCompleteRef.current = false;
-            transitionToIdle(); // Normal flush
+            transitionToIdle();
           }
           break;
         }
@@ -1380,10 +1323,6 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "generation_complete":
-          // The model finished generating content for this turn.
-          // Fires BEFORE turn_complete. Useful for diagnostics:
-          // if generation_complete fires but no audio was received,
-          // the model generated an empty response server-side.
           loggerRef.current?.log("event:generation-complete", {
             hadAudio: hadAudioInCurrentTurn.current,
           });
@@ -1394,8 +1333,10 @@ export function useLiveSession(): UseLiveSessionReturn {
           break;
 
         case "error":
-          if (event.error.message.includes("stale") && !isReconnectingRef.current) {
-            // Cooldown check for stale-triggered reconnects too
+          if (
+            (event.error.message.includes("stale") || event.error.message.includes("Connection dead")) &&
+            !isReconnectingRef.current
+          ) {
             const sinceLastReconnect = Date.now() - reconnectCompletedAt.current;
             if (sinceLastReconnect < RECONNECT_COOLDOWN_MS && reconnectCompletedAt.current > 0) {
               loggerRef.current?.log("reconnect:stale-cooldown-active", {
@@ -1444,7 +1385,6 @@ export function useLiveSession(): UseLiveSessionReturn {
 
       setTimeout(() => {
         if (!client.isHealthy && !isReconnectingRef.current && statusRef.current === "connected") {
-          // Don't trigger reconnect if we just completed one
           const sinceLastReconnect = Date.now() - reconnectCompletedAt.current;
           if (sinceLastReconnect < RECONNECT_COOLDOWN_MS && reconnectCompletedAt.current > 0) {
             loggerRef.current?.log("health:tab-visible-cooldown", {
@@ -1461,6 +1401,26 @@ export function useLiveSession(): UseLiveSessionReturn {
     visibilityHandlerRef.current = handler;
     document.addEventListener("visibilitychange", handler);
   }, [attemptReconnect]);
+
+  // -----------------------------------------------
+  // Canvas block deletion handler
+  //
+  // Called by CanvasSnapshotEngine when reconciliation detects that the
+  // user deleted AI blocks from the canvas via Excalidraw's UI.
+  // Removes items from whiteboard React state so AI Notes panel stays in sync.
+  // -----------------------------------------------
+
+  const handleCanvasBlocksRemovedByUser = useCallback((itemIds: string[]) => {
+    if (itemIds.length === 0) return;
+
+    loggerRef.current?.log("canvas:blocks-removed-by-user", {
+      count: itemIds.length,
+      itemIds,
+    });
+
+    const idSet = new Set(itemIds);
+    setWhiteboard((prev) => prev.filter((item) => !idSet.has(item.id)));
+  }, []);
 
   // -----------------------------------------------
   // Shared connection logic
@@ -1544,6 +1504,8 @@ export function useLiveSession(): UseLiveSessionReturn {
         volumeRef.current = vol;
       }
 
+      // Start the snapshot engine with the new onBlocksRemovedByUser callback.
+      // This wires canvas deletion detection → whiteboard React state sync.
       snapshotEngineRef.current.start(canvasBridgeRef.current, {
         sendImage: (base64, mimeType, text) => {
           hadUserInputSinceLastTurn.current = true;
@@ -1553,9 +1515,10 @@ export function useLiveSession(): UseLiveSessionReturn {
           queueContextMessage(text);
         },
         isAiSpeaking: () => aiStateRef.current !== "idle",
+        onBlocksRemovedByUser: handleCanvasBlocksRemovedByUser,
       });
     },
-    [handleEvent, installVisibilityReconnect, transitionToIdle, setMicLevelThrottled, queueContextMessage]
+    [handleEvent, installVisibilityReconnect, transitionToIdle, setMicLevelThrottled, queueContextMessage, handleCanvasBlocksRemovedByUser]
   );
 
   const startSession = useCallback(
@@ -1786,7 +1749,7 @@ export function useLiveSession(): UseLiveSessionReturn {
   }, []);
 
   // -----------------------------------------------
-  // Unified attachment handler (documents + images)
+  // Unified attachment handler
   // -----------------------------------------------
 
   const handleAttachment = useCallback(async (file: File) => {
